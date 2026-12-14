@@ -13026,6 +13026,11 @@ function render(): void {
     if (showMobileGroupStage) {
       root.innerHTML = `
         <div class="mobile-shell wx-mobile">
+          <div class="lg-blobs lg-blobs-mobile" aria-hidden="true">
+            <div class="lg-blob lg-blob-1"></div>
+            <div class="lg-blob lg-blob-2"></div>
+            <div class="lg-blob lg-blob-3"></div>
+          </div>
           ${renderGroupRightStage(snapshot)}
           ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
@@ -13041,6 +13046,11 @@ function render(): void {
             : renderMobileContactsTab(snapshot);
       root.innerHTML = `
         <div class="mobile-shell mobile-im-shell wx-mobile">
+          <div class="lg-blobs lg-blobs-mobile" aria-hidden="true">
+            <div class="lg-blob lg-blob-1"></div>
+            <div class="lg-blob lg-blob-2"></div>
+            <div class="lg-blob lg-blob-3"></div>
+          </div>
           <div class="mobile-im-body">${mobileBodyHtml}</div>
           <nav class="mobile-bottom-nav" aria-label="${tHtml("主导航")}">
             <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
@@ -13126,6 +13136,30 @@ function render(): void {
       const cardEl = document.querySelector<HTMLElement>(".wx-desktop > .inline-modal .modal-card");
       animateModalMorphOpen(cardEl, lastModalTriggerRect);
     }
+  } else {
+    attachLiquidLens(
+      document.querySelector<HTMLElement>(".mobile-bottom-nav"),
+      "mobile-bottom-nav",
+      {
+        axis: "x",
+        goo: false,
+        itemSelector: ".mobile-nav-item",
+        activeSelector: ".mobile-nav-item.active",
+        iconSelector: ".mobile-nav-icon",
+        onSelect: (el) => el.click(),
+      }
+    );
+    attachLiquidLens(
+      document.querySelector<HTMLElement>(".wx-chat-filter-bar.is-mobile"),
+      "mobile-filter-pills",
+      {
+        axis: "x",
+        goo: false,
+        itemSelector: ".wx-chat-filter-pill",
+        activeSelector: ".wx-chat-filter-pill.active",
+        onSelect: (el) => el.click(),
+      }
+    );
   }
   hydrateCachedMediaElements();
   if (accountInputSelection) {
