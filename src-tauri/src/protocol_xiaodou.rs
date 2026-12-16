@@ -1545,6 +1545,50 @@ fn collect_set_cookies(headers: &HeaderMap, default_host: &str, out: &mut BTreeM
   }
 }
 
+pub fn collect_missing_xiaodou_root_cookies(cookies: &[ImportedCookieSpec]) -> Vec<ImportedCookieSpec> {
+  use std::collections::HashSet;
+
+  let mut existing_root_names: HashSet<String> = HashSet::new();
+  for c in cookies {
+    let name = c.name.trim();
+    if name.is_empty() {
+      continue;
+    }
+    let dom = c.domain.trim().to_ascii_lowercase();
+    if dom == ".doubao.com" || dom == "doubao.com" || dom == "www.doubao.com" {
+      existing_root_names.insert(name.to_ascii_lowercase());
+    }
+  }
+
+  let mut added_names: HashSet<String> = HashSet::new();
+  let mut out: Vec<ImportedCookieSpec> = Vec::new();
+  for c in cookies {
+    let name = c.name.trim();
+    if name.is_empty() || c.value.is_empty() {
+      continue;
+    }
+    let bare = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if bare != "doubao.com" && !bare.ends_with(".doubao.com") {
+      continue;
+    }
+    let key = name.to_ascii_lowercase();
+    if existing_root_names.contains(&key) || !added_names.insert(key) {
+      continue;
+    }
+    let mut cloned = c.clone();
+    cloned.domain = ".doubao.com".to_string();
+    cloned.path = "/".to_string();
+    out.push(cloned);
+  }
+  out
+}
+
+pub fn normalize_xiaodou_web_cookies(mut cookies: Vec<ImportedCookieSpec>) -> Vec<ImportedCookieSpec> {
+  let extra = collect_missing_xiaodou_root_cookies(&cookies);
+  cookies.extend(extra);
+  cookies
+}
+
 fn cookie_map_to_header(map: &BTreeMap<(String, String), ImportedCookieSpec>) -> String {
   let mut by_name = BTreeMap::<String, String>::new();
   for spec in map.values() {
@@ -1748,7 +1792,7 @@ pub async fn poll_qr_login(proxy_url: Option<&url::Url>, token: &str) -> Xiaodou
     "confirmed" => {
       let redir = data.get("redirect_url").and_then(|v| v.as_str());
       follow_passport_redirects(&client, redir, &mut cookie_map).await;
-      let cookies: Vec<ImportedCookieSpec> = cookie_map.into_values().collect();
+      let cookies = normalize_xiaodou_web_cookies(cookie_map.into_values().collect());
       XiaodouQrPollOutcome::Confirmed { cookies }
     }
     _ => XiaodouQrPollOutcome::New,
@@ -2099,7 +2143,7 @@ pub async fn verify_sms_login(
   }
 
   Ok(XiaodouSmsLoginResult {
-    cookies: cookie_map.into_values().collect(),
+    cookies: normalize_xiaodou_web_cookies(cookie_map.into_values().collect()),
   })
 }
 
@@ -2485,5 +2529,39 @@ mod tests {
     assert_eq!(acc.media[1].url, "https://cdn.doubao.com/gen/vid-01.mp4");
     assert_eq!(acc.media[2].kind, "document");
     assert_eq!(acc.media[2].name.as_deref(), Some("notes.txt"));
+  }
+
+  #[test]
+  fn xiaodou_root_cookie_normalization_mirrors_subdomains_without_duplicates() {
+    let mk = |name: &str, value: &str, domain: &str| ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: "/passport".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: Some("lax".to_string()),
+      max_age_secs: Some(3600),
+    };
+    let input = vec![
+      mk("sessionid", "s_root", ".doubao.com"),
+      mk("sessionid", "s_api", "api-normal.doubao.com"),
+      mk("sid_tt", "sid_1", "api-normal.doubao.com"),
+      mk("sid_guard", "guard_1", "accounts.doubao.com"),
+      mk("sid_tt", "sid_dup", "accounts.doubao.com"),
+      mk("other_tok", "x", "bytedance.com"),
+    ];
+    let missing = collect_missing_xiaodou_root_cookies(&input);
+    assert_eq!(missing.len(), 2);
+    assert_eq!(missing[0].name, "sid_tt");
+    assert_eq!(missing[0].value, "sid_1");
+    assert_eq!(missing[0].domain, ".doubao.com");
+    assert_eq!(missing[0].path, "/");
+    assert_eq!(missing[1].name, "sid_guard");
+    assert_eq!(missing[1].domain, ".doubao.com");
+    assert_eq!(missing[1].path, "/");
+
+    let normalized = normalize_xiaodou_web_cookies(input);
+    assert_eq!(normalized.len(), 8);
   }
 }

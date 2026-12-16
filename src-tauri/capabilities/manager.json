@@ -76,6 +76,7 @@
     "allow-dismiss-notice",
     "allow-trigger-quota-sync",
     "allow-update-app-settings",
+    "allow-translate-text",
     "allow-test-reply-notification",
     "allow-switch-direct-chat-topic",
     "allow-delete-direct-chat-topic",
@@ -138,6 +139,11 @@
     "allow-self-hosted-sync-revoke-device",
     "allow-self-hosted-sync-logout",
     "allow-self-hosted-sync-pull-events-now",
+    "allow-account-auth",
+    "allow-account-refresh-profile",
+    "allow-account-list-devices",
+    "allow-account-revoke-device",
+    "allow-account-logout",
     "allow-get-browser-bridge-status",
     "allow-update-browser-bridge-config",
     "allow-open-browser-extension-dir",
@@ -157,6 +163,7 @@
     "allow-upsert-mcp-server",
     "allow-delete-mcp-server",
     "allow-test-mcp-server",
-    "allow-pick-local-attachment-files"
+    "allow-pick-local-attachment-files",
+    "allow-stop-group-relay"
   ]
 }

@@ -23,6 +23,8 @@ pub struct DirectUploadAttachment {
   pub size: usize,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub local_path: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub extracted_text: Option<String>,
 }
 
 #[derive(Debug)]

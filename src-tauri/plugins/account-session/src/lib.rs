@@ -314,6 +314,7 @@ pub async fn import_profile_cookies(
   url: &str,
   cookies: Vec<String>,
   cookie_specs: Vec<MobileImportedCookie>,
+  clear_hosts: Vec<String>,
 ) -> Result<(), String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge
@@ -325,6 +326,7 @@ pub async fn import_profile_cookies(
         "url": url,
         "cookies": cookies,
         "cookieSpecs": cookie_specs,
+        "clearHosts": clear_hosts,
       }),
     )
     .await
@@ -472,6 +474,24 @@ pub async fn http_request(
         "body": body,
       }),
     )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(mobile)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileDeviceIdentity {
+  pub device_id: String,
+  pub device_name: String,
+}
+
+#[cfg(mobile)]
+pub async fn get_device_identity(app: &AppHandle) -> Result<MobileDeviceIdentity, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async("getDeviceIdentity", serde_json::json!({}))
     .await
     .map_err(|e| e.to_string())
 }

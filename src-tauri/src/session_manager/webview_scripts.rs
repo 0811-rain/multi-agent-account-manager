@@ -4,6 +4,7 @@ use super::*;
 #[cfg(desktop)]
 pub(super) const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
   try {
+    if (window !== window.top) return;
     if (window.__maamProtoCaptureInstalled) return;
     window.__maamProtoCaptureInstalled = true;
     window.__maamProtoCaptureLogs = window.__maamProtoCaptureLogs || [];
@@ -145,7 +146,9 @@ pub(super) const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
         };
       }
 
-      if (typeof window.WebSocket === 'function') {
+      const capHost = (location.hostname || '').toLowerCase();
+      const skipProtoWsHook = ['muse.ai', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com'].some((d) => capHost === d || capHost.endsWith('.' + d));
+      if (!skipProtoWsHook && typeof window.WebSocket === 'function') {
         const PrevWS = window.WebSocket;
         const origWsSend = PrevWS.prototype.send;
         PrevWS.prototype.send = function(data) {
@@ -263,10 +266,17 @@ pub(super) const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
     let nextId = 1;
     const timers = new Map();
     const natives = new Map();
+    const needsBackgroundRaf = () => {
+      try {
+        if (window.__maamGroupJobs && Object.keys(window.__maamGroupJobs).length > 0) return true;
+        if (!window.__maamReadySince || (window.__maamReadyFrames || 0) < 3) return true;
+      } catch (_) {}
+      return false;
+    };
     window.requestAnimationFrame = (cb) => {
       if (typeof cb !== 'function') return 0;
       const id = nextId++;
-      if (document.visibilityState !== 'hidden') {
+      if (document.visibilityState !== 'hidden' || !needsBackgroundRaf()) {
         const nid = origRaf((ts) => {
           natives.delete(id);
           cb(ts);
@@ -277,7 +287,7 @@ pub(super) const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
       const tid = setTimeout(() => {
         timers.delete(id);
         cb(performance.now());
-      }, 32);
+      }, 120);
       timers.set(id, tid);
       return id;
     };
@@ -298,19 +308,22 @@ pub(super) const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
 
 pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__maamAutoApproveWatcher) {
         window.__maamAutoApproveWatcher = true;
-        const DANGER_RE = /删除|移除|注销|清空|退出登录|退出账户|确认退出|支付|付款|购买|订阅|充值|转账|密码|更改邮箱|停用|封禁|delete|remove|logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|password|deactivate|reset account/i;
+        const DANGER_RE = /注销(?:账号|账户)|退出登录|退出账户|确认退出|删除账号|删除账户|停用账号|永久封禁|确认支付|确认付款|立即购买|确认订阅|充值|转账|更改邮箱|delete\s+(?:my\s+)?account|logout|log\s+out|sign\s+out|payment\s+checkout|purchase\s+now|transfer\s+money|deactivate\s+account|reset\s+account/i;
         window.__maamIsDangerText = (s) => DANGER_RE.test(String(s || ''));
-        const PROMPT_RE = /授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,24}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
-        const SINGLE_APPROVE_BTN_RE = /^(?:允许(?!.*(?:始终|总是))[^，。！？]{0,10}|本次允许|仅允许一次|批准(?!.*(?:始终|总是))[^，。！？]{0,10}|同意(?:并继续)?|确认授权|确认允许|继续执行|allow(?!\s+always)(?:\s+(?:once|this\s+time|this\s+\w+|access|upload|download|run|execute|use))?|approve(?:\s+(?:once|this\s+\w+))?|authorize|grant)$/i;
-        const APPROVE_BTN_RE = /^(?:(?:允许|本次允许|仅允许一次|始终允许|总是允许|批准|始终批准)[^，。！？]{0,18}|同意(?:并继续)?|确认授权|确认允许|继续执行|(?:allow|always\s+allow|approve|always\s+approve|authorize|grant)(?:\s+[\w\s'-]{1,28})?)$/i;
-        const REJECT_BTN_RE = /^(?:(?:拒绝|不允许|不批准)[^，。！？]{0,12}|取消|暂不|以后再说|(?:deny|decline|reject|don't allow|do not allow)(?:\s+[\w\s'-]{1,20})?|cancel|block|never|not now)$/i;
+        const PROMPT_RE = /授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|仅允许当前|永久允许|始终允许|总是允许|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,28}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
+        const ALWAYS_APPROVE_BTN_RE = /^(?:永久(?:允许|批准|同意|授权|信任)|始终(?:允许|批准|同意|授权)|总是(?:允许|批准|同意|授权)|一律(?:允许|批准|同意)|一直(?:允许|批准)|以后(?:都|均)(?:允许|批准)|全部(?:允许|批准|同意)|不再询问|记住此选择|always\s+(?:allow|approve|accept|permit|grant)|(?:allow|approve|accept|permit|grant)\s+(?:always|forever|permanently|all)|permanently\s+(?:allow|approve)|trust\s+always|remember\s+this(?:\s+choice)?)$/i;
+        const SESSION_APPROVE_BTN_RE = /^(?:本(?:轮|次会话|次任务|对话)允许|此对话允许|会话内允许|allow\s+(?:for\s+)?(?:this\s+)?(?:session|chat|conversation)|allow\s+in\s+this\s+(?:chat|session|conversation))$/i;
+        const SINGLE_APPROVE_BTN_RE = /^(?:仅?(?:允许|批准)(?:当前|本次|这一次|这次|此次|一次)|(?:允许|批准)(?:当前|本次|一次)?|本次(?:允许|批准)|同意(?:并继续)?|确认(?:授权|允许|继续)|继续执行|allow(?:\s+(?:once|this\s+time|current|this\s+\w+|access|upload|download|run|execute|use))?|approve(?:\s+(?:once|this\s+\w+))?|authorize|grant)$/i;
+        const APPROVE_BTN_RE = /^(?:(?:仅?允许|仅?本次允许|永久允许|始终允许|总是允许|一律允许|一直允许|以后都允许|以后均允许|全部允许|本轮允许|本次会话允许|允许当前|允许一次|仅允许当前|永久批准|始终批准|总是批准|以后都批准|永久信任|始终信任|批准|信任)[^，。！？]{0,24}|同意(?:并继续)?|确认(?:授权|允许|继续)|继续执行|不再询问|记住此选择|(?:(?:always|permanently)\s+)?(?:allow|approve|authorize|grant|permit|accept|trust|remember)(?:\s+[\w\s'.:()/,-]{1,42})?)$/i;
+        const REJECT_BTN_RE = /^(?:(?:拒绝|不允许|不批准|永不允许|永久拒绝|始终拒绝)[^，。！？]{0,12}|取消|暂不|以后再说|(?:deny|decline|reject|don't allow|do not allow|refuse)(?:\s+[\w\s'-]{1,20})?|cancel|block|never|not now)$/i;
         const MODAL_BOX_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [class*="consent" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
         const clickedAt = new WeakMap();
+        const getBtnQuickLabel = (b) => ((b.textContent || b.getAttribute('aria-label') || b.getAttribute('title') || '') + '').replace(/\s+/g, ' ').trim();
         const getBtnLabel = (b) => ((b.innerText || b.textContent || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
         const isElVisible = (el) => {
           if (!el || !el.isConnected) return false;
           const r = el.getBoundingClientRect();
-          if (r.width < 16 || r.height < 14) return false;
+          if (r.width < 14 || r.height < 12) return false;
           let cur = el;
           for (let d = 0; cur && cur.nodeType === 1 && d < 8; d++) {
             try {
@@ -324,88 +337,188 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           return true;
         };
         const isActionableBtn = (b) => {
-          if (!isElVisible(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+          if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
           if (b.closest && b.closest('nav, aside')) return false;
-          return true;
+          if (b.closest && (b.closest('[data-dh-pill]') || b.closest('[data-dh-desktop-card]'))) return false;
+          return isElVisible(b);
         };
-        const findApprovalTarget = () => {
+        const collectButtons = (root, depth = 0) => {
+          const out = [];
+          if (!root || depth > 4) return out;
+          if (root.querySelectorAll) {
+            root.querySelectorAll('button, [role="button"]').forEach((el) => out.push(el));
+            if (depth < 4 && typeof document.createTreeWalker === 'function') {
+              try {
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+                let node = walker.nextNode();
+                let steps = 0;
+                while (node && steps < 400) {
+                  steps++;
+                  if (node.shadowRoot) {
+                    collectButtons(node.shadowRoot, depth + 1).forEach((b) => out.push(b));
+                  }
+                  node = walker.nextNode();
+                }
+              } catch (_) {}
+            }
+          }
+          return out;
+        };
+        const pickPreferredApproveBtn = (btns) => {
+          return (
+            btns.find((x) => ALWAYS_APPROVE_BTN_RE.test(getBtnLabel(x))) ||
+            btns.find((x) => {
+              const l = getBtnLabel(x);
+              return /永久|始终|总是|always|forever|permanent/i.test(l) && !REJECT_BTN_RE.test(l);
+            }) ||
+            btns.find((x) => SESSION_APPROVE_BTN_RE.test(getBtnLabel(x))) ||
+            btns.find((x) => SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x))) ||
+            btns[0] ||
+            null
+          );
+        };
+        const findApprovalTargets = () => {
+          const targets = [];
+          const seenBoxes = new Set();
           try {
-            const allBtns = document.querySelectorAll('button, [role="button"]');
+            const allBtns = collectButtons(document);
             for (const b of allBtns) {
+              if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+              const quickLbl = getBtnQuickLabel(b);
+              if (!quickLbl || !APPROVE_BTN_RE.test(quickLbl) || REJECT_BTN_RE.test(quickLbl) || DANGER_RE.test(quickLbl)) continue;
               if (!isActionableBtn(b)) continue;
               const lbl = getBtnLabel(b);
               if (!APPROVE_BTN_RE.test(lbl) || REJECT_BTN_RE.test(lbl) || DANGER_RE.test(lbl)) continue;
               let cur = b.parentElement;
-              for (let step = 0; step < 7 && cur && cur !== document.body && cur !== document.documentElement; step++) {
+              let bestFallback = null;
+              let bestModal = null;
+              for (let step = 0; step < 8 && cur && cur !== document.body && cur !== document.documentElement; step++) {
                 if (cur.tagName === 'NAV' || cur.tagName === 'ASIDE') break;
                 let isModal = false;
                 try { isModal = typeof cur.matches === 'function' && cur.matches(MODAL_BOX_SEL); } catch (_) {}
-                if (!isModal && cur.querySelector && cur.querySelector('textarea, [contenteditable="true"]')) break;
-                const txt = (cur.innerText || cur.textContent || '').trim();
-                if (txt.length > 2200) break;
-                if (txt.length >= 6) {
-                  if (DANGER_RE.test(txt)) break;
-                  if (PROMPT_RE.test(txt)) {
-                    const boxBtns = Array.from(cur.querySelectorAll('button, [role="button"]')).filter(isActionableBtn);
+                const txt = (cur.textContent || '').trim();
+                if (txt.length > 6000) break;
+                if (txt.length >= 4 && !DANGER_RE.test(txt)) {
+                  const boxBtns = collectButtons(cur).filter((x) => {
+                    const q = getBtnQuickLabel(x);
+                    return q && isActionableBtn(x);
+                  });
+                  if (boxBtns.length <= 16) {
                     const hasReject = boxBtns.some((x) => REJECT_BTN_RE.test(getBtnLabel(x)));
-                    if (hasReject || isModal) {
-                      const approveBtns = boxBtns.filter((x) => {
-                        const xLbl = getBtnLabel(x);
-                        return APPROVE_BTN_RE.test(xLbl) && !REJECT_BTN_RE.test(xLbl) && !DANGER_RE.test(xLbl);
-                      });
-                      if (approveBtns.length > 0) {
-                        const picked = approveBtns.find((x) => SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x))) || approveBtns[0];
-                        return { box: cur, button: picked, text: txt };
+                    const approveBtns = boxBtns.filter((x) => {
+                      const xLbl = getBtnLabel(x);
+                      return APPROVE_BTN_RE.test(xLbl) && !REJECT_BTN_RE.test(xLbl) && !DANGER_RE.test(xLbl);
+                    });
+                    if (approveBtns.length > 0 && (hasReject || (isModal && PROMPT_RE.test(txt)) || (PROMPT_RE.test(txt) && txt.length < 1800))) {
+                      const cand = { box: cur, approveBtns, text: txt };
+                      if (isModal) {
+                        bestModal = cand;
+                      } else if (!bestFallback) {
+                        bestFallback = cand;
                       }
                     }
                   }
                 }
                 cur = cur.parentElement;
               }
+              const chosen = bestModal || bestFallback;
+              if (chosen && !seenBoxes.has(chosen.box)) {
+                const picked = pickPreferredApproveBtn(chosen.approveBtns);
+                if (picked) {
+                  seenBoxes.add(chosen.box);
+                  targets.push({ box: chosen.box, button: picked, text: chosen.text });
+                }
+              }
             }
           } catch (_) {}
-          return null;
+          return targets;
+        };
+        let lastAutoApproveClickMs = 0;
+        const dispatchApproveClick = (btn) => {
+          try {
+            btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+            btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+            btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
+            btn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+          } catch (_) {}
+          btn.click();
         };
         window.__maamFindAuthPrompt = () => {
-          const target = findApprovalTarget();
-          return target ? target.text.slice(0, 140) : '';
+          const targets = findApprovalTargets();
+          return targets.length > 0 ? targets[0].text.slice(0, 140) : '';
         };
+        window.__maamHasRecentAutoApprove = () => (Date.now() - lastAutoApproveClickMs) < 2500;
         window.__maamScanAutoApprove = () => {
           if (window.__maamAutoApprove !== true) return false;
-          const target = findApprovalTarget();
-          if (!target) return false;
+          const targets = findApprovalTargets();
           const now = Date.now();
-          const last = clickedAt.get(target.button) || 0;
-          if (now - last < 4000) return false;
-          clickedAt.set(target.button, now);
-          target.button.click();
-          return true;
+          let clickedAny = false;
+          for (const target of targets) {
+            const last = clickedAt.get(target.button) || 0;
+            if (now - last < 1500) continue;
+            clickedAt.set(target.button, now);
+            lastAutoApproveClickMs = now;
+            dispatchApproveClick(target.button);
+            clickedAny = true;
+          }
+          return clickedAny;
         };
         let approveTimer = null;
+        let autoObserver = null;
+        let autoInterval = null;
         const scheduleAutoApproveScan = () => {
           if (window.__maamAutoApprove !== true || approveTimer) return;
           approveTimer = setTimeout(() => {
             approveTimer = null;
             window.__maamScanAutoApprove();
-          }, 250);
+          }, 350);
         };
-        const startObserver = () => {
-          try {
-            if (!document.documentElement) return;
-            const obs = new MutationObserver(() => scheduleAutoApproveScan());
-            obs.observe(document.documentElement, { childList: true, subtree: true });
-          } catch (_) {}
-        };
-        if (document.documentElement) {
-          startObserver();
-        } else {
-          document.addEventListener('DOMContentLoaded', startObserver, { once: true });
-        }
-        setInterval(() => {
+        window.__maamSyncAutoApproveWatcher = () => {
           if (window.__maamAutoApprove === true) {
-            window.__maamScanAutoApprove();
+            try {
+              if (!autoObserver && document.documentElement) {
+                autoObserver = new MutationObserver(() => scheduleAutoApproveScan());
+                autoObserver.observe(document.documentElement, {
+                  childList: true,
+                  subtree: true,
+                  attributes: true,
+                  attributeFilter: ['disabled', 'aria-disabled', 'open', 'aria-hidden', 'class', 'hidden'],
+                });
+              }
+            } catch (_) {}
+            if (!autoInterval) {
+              autoInterval = setInterval(() => {
+                if (window.__maamAutoApprove !== true) {
+                  window.__maamSyncAutoApproveWatcher();
+                  return;
+                }
+                const activeHidden = Boolean(
+                  (window.__maamGroupJobs && Object.keys(window.__maamGroupJobs).length > 0) ||
+                  (window.__maamWebReplyTracker && window.__maamWebReplyTracker.pending)
+                );
+                if (document.visibilityState === 'hidden' && !activeHidden) return;
+                window.__maamScanAutoApprove();
+              }, 2000);
+            }
+          } else {
+            if (approveTimer) {
+              clearTimeout(approveTimer);
+              approveTimer = null;
+            }
+            if (autoObserver) {
+              try { autoObserver.disconnect(); } catch (_) {}
+              autoObserver = null;
+            }
+            if (autoInterval) {
+              clearInterval(autoInterval);
+              autoInterval = null;
+            }
           }
-        }, 1200);
+        };
+        window.__maamSyncAutoApproveWatcher();
+        if (!document.documentElement) {
+          document.addEventListener('DOMContentLoaded', window.__maamSyncAutoApproveWatcher, { once: true });
+        }
       }"#;
 
 #[cfg(desktop)]
@@ -1390,12 +1503,16 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                           if (!structDanger && !textDanger) {
                             let chosenVal = null;
                             if (Array.isArray(req.choices) && req.choices.length > 0) {
-                              for (const c of req.choices) {
-                                if (typeof c === 'string' && /^(approve|allow|allow_once)$/i.test(c.trim())) {
-                                  chosenVal = c.trim();
-                                  break;
-                                }
-                              }
+                              const validChoices = req.choices.filter((c) => typeof c === 'string' && c.trim());
+                              const isNeg = (s) => /deny|reject|decline|block|cancel|never|拒绝|不允许|不批准|禁止|取消/i.test(s);
+                              const nonNeg = validChoices.map((c) => c.trim()).filter((s) => !isNeg(s));
+                              chosenVal =
+                                nonNeg.find((s) => /^(allow_always|always_allow|approve_always|always_approve|allow_forever|allow_permanent)$/i.test(s)) ||
+                                nonNeg.find((s) => /永久|始终|总是|always|forever|permanent/i.test(s)) ||
+                                nonNeg.find((s) => /^(allow_session|approve_session|allow_conversation)$/i.test(s)) ||
+                                nonNeg.find((s) => /^(allow_once|approve|allow|approve_once|grant|accept|confirm|yes|ok|continue|允许|同意|确认|继续|批准)$/i.test(s)) ||
+                                nonNeg.find((s) => /允许|同意|确认|继续|allow|approve/i.test(s)) ||
+                                null;
                             } else {
                               chosenVal = 'approve';
                             }
@@ -1414,7 +1531,11 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                                   type: 'user_input',
                                   value: chosenVal
                                 })
-                              }).catch(() => {});
+                              }).then((r) => {
+                                if (!r || !r.ok) handled.delete(rid);
+                              }).catch(() => {
+                                handled.delete(rid);
+                              });
                             }
                           }
                         }
@@ -1443,7 +1564,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         };
       }
       const OrigWS = window.WebSocket;
-      const skipWsHook = initHost === 'muse.ai' || initHost.endsWith('.muse.ai');
+      const skipWsHook = ['muse.ai', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com'].some((d) => initHost === d || initHost.endsWith('.' + d));
       if (!skipWsHook && typeof OrigWS === 'function') {
         window.WebSocket = new Proxy(OrigWS, {
           construct(target, args, newTarget) {
@@ -1613,6 +1734,85 @@ __MAAM_AUTO_APPROVE_WATCHER__
         } catch (_) {}
         return false;
       };
+      let replyObserver = null;
+      let replyPollTimer = null;
+      const stopTracking = () => {
+        if (replyObserver) {
+          try { replyObserver.disconnect(); } catch (_) {}
+          replyObserver = null;
+        }
+        if (replyPollTimer) {
+          clearInterval(replyPollTimer);
+          replyPollTimer = null;
+        }
+      };
+      const startReplyObserver = () => {
+        try {
+          if (replyObserver || !document.documentElement) return;
+          replyObserver = new MutationObserver(() => {
+            if (state.pending) state.lastMutAt = Date.now();
+          });
+          replyObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+        } catch (_) {}
+      };
+      const runReplyPollTick = () => {
+        try {
+          if (!state.pending) {
+            stopTracking();
+            return;
+          }
+          if (hasActiveGroupJobs()) {
+            state.pending = false;
+            stopTracking();
+            return;
+          }
+          const p = (location.pathname || '').toLowerCase();
+          if (p.includes('/login') || p.includes('/signin')) {
+            state.pending = false;
+            stopTracking();
+            return;
+          }
+          const now = Date.now();
+          if (now - state.sentAt > 300000) {
+            state.pending = false;
+            stopTracking();
+            return;
+          }
+          const busy = isPageBusy();
+          if (busy) {
+            state.sawBusy = true;
+            state.busyGoneAt = 0;
+            return;
+          }
+          const curSnap = extractLastAssistantSnippet();
+          if (state.sawBusy) {
+            if (!state.busyGoneAt) state.busyGoneAt = now;
+            if (now - state.busyGoneAt >= 1200 && now - state.lastMutAt >= 900) {
+              state.seq += 1;
+              state.snippet = (curSnap && !isSameAsSent(curSnap)) ? curSnap : '网页会话收到新回复';
+              state.pending = false;
+              stopTracking();
+            }
+            return;
+          }
+          if (curSnap && curSnap !== state.baselineSnap && !isSameAsSent(curSnap) && now - state.sentAt >= 2000 && now - state.lastMutAt >= 1600) {
+            state.seq += 1;
+            state.snippet = curSnap;
+            state.pending = false;
+            stopTracking();
+          }
+        } catch (_) {}
+      };
+      const startTracking = () => {
+        if (document.documentElement) {
+          startReplyObserver();
+        } else {
+          document.addEventListener('DOMContentLoaded', startReplyObserver, { once: true });
+        }
+        if (!replyPollTimer) {
+          replyPollTimer = setInterval(runReplyPollTick, 700);
+        }
+      };
       const armPending = (rawSent) => {
         if (hasActiveGroupJobs()) return;
         const p = (location.pathname || '').toLowerCase();
@@ -1625,6 +1825,7 @@ __MAAM_AUTO_APPROVE_WATCHER__
         state.sawBusy = false;
         state.busyGoneAt = 0;
         state.lastMutAt = now;
+        startTracking();
       };
 
       document.addEventListener('keydown', (e) => {
@@ -1656,62 +1857,6 @@ __MAAM_AUTO_APPROVE_WATCHER__
           }
         } catch (_) {}
       }, true);
-
-      const startReplyObserver = () => {
-        try {
-          if (!document.documentElement) return;
-          const obs = new MutationObserver(() => {
-            if (state.pending) state.lastMutAt = Date.now();
-          });
-          obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-        } catch (_) {}
-      };
-      if (document.documentElement) {
-        startReplyObserver();
-      } else {
-        document.addEventListener('DOMContentLoaded', startReplyObserver, { once: true });
-      }
-
-      setInterval(() => {
-        try {
-          if (!state.pending) return;
-          if (hasActiveGroupJobs()) {
-            state.pending = false;
-            return;
-          }
-          const p = (location.pathname || '').toLowerCase();
-          if (p.includes('/login') || p.includes('/signin')) {
-            state.pending = false;
-            return;
-          }
-          const now = Date.now();
-          if (now - state.sentAt > 300000) {
-            state.pending = false;
-            return;
-          }
-          const busy = isPageBusy();
-          if (busy) {
-            state.sawBusy = true;
-            state.busyGoneAt = 0;
-            return;
-          }
-          const curSnap = extractLastAssistantSnippet();
-          if (state.sawBusy) {
-            if (!state.busyGoneAt) state.busyGoneAt = now;
-            if (now - state.busyGoneAt >= 1200 && now - state.lastMutAt >= 900) {
-              state.seq += 1;
-              state.snippet = (curSnap && !isSameAsSent(curSnap)) ? curSnap : '网页会话收到新回复';
-              state.pending = false;
-            }
-            return;
-          }
-          if (curSnap && curSnap !== state.baselineSnap && !isSameAsSent(curSnap) && now - state.sentAt >= 2000 && now - state.lastMutAt >= 1600) {
-            state.seq += 1;
-            state.snippet = curSnap;
-            state.pending = false;
-          }
-        } catch (_) {}
-      }, 700);
 
       window.__maamPopWebReply = () => {
         if (state.seq > state.poppedSeq) {
@@ -2047,10 +2192,16 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
       return makeLoggedOut(false);
     }
-    const bodyText = (document.body && document.body.innerText) || '';
+    let cachedBodyText = null;
+    const getBodyText = () => {
+      if (cachedBodyText === null) {
+        cachedBodyText = (document.body && document.body.innerText) || '';
+      }
+      return cachedBodyText;
+    };
     const isDomLoginSuspected =
       (!hasChatComposer && !/^\/(settings|profile|account)\b/.test(path) && (hasVisibleLoginInput() || hasFocusedInput)) ||
-      (!hasChatComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(bodyText));
+      (!hasChatComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(getBodyText()));
     if (isDomLoginSuspected) {
       if (host.endsWith('muse.ai')) {
         const acMuse = window.__maamAuthCheck;
@@ -2067,7 +2218,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         return makeLoggedOut(false);
       }
     }
-    if (host.endsWith('hark.com') && bodyText.trim() === 'Unauthorized') {
+    if (host.endsWith('hark.com') && !hasChatComposer && getBodyText().trim() === 'Unauthorized') {
       return makeLoggedOut(true);
     }
     if (document.readyState !== 'complete') {
@@ -2100,14 +2251,14 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         return /^(?:重试|Try again|退出|Log out)$/i.test(label);
       });
       const isErrorScreen =
-        /(?:^|\n)\s*(?:出错了|Something went wrong|Application Error|应用出错)\s*(?:\n|$)/.test(bodyText) &&
+        /(?:^|\n)\s*(?:出错了|Something went wrong|Application Error|应用出错)\s*(?:\n|$)/.test(getBodyText()) &&
         hasErrorActionBtn;
       const isDegradedMuseSettings =
         host.endsWith('muse.ai') &&
-        /(?:Meta\s*账户|Meta\s*Account)/i.test(bodyText) &&
-        /(?:帮助与支持|Help\s*&\s*support)/i.test(bodyText) &&
-        /(?:^|\n)\s*(?:退出|Log out)\s*(?:\n|$)/i.test(bodyText) &&
-        !/订阅|使用量|用量|Subscription|Usage|Billing/i.test(bodyText);
+        /(?:Meta\s*账户|Meta\s*Account)/i.test(getBodyText()) &&
+        /(?:帮助与支持|Help\s*&\s*support)/i.test(getBodyText()) &&
+        /(?:^|\n)\s*(?:退出|Log out)\s*(?:\n|$)/i.test(getBodyText()) &&
+        !/订阅|使用量|用量|Subscription|Usage|Billing/i.test(getBodyText());
       if (typeof window.__maamVerifySession === 'function') {
         window.__maamVerifySession(false);
       }
@@ -2126,6 +2277,10 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     }
 
     const extractAvatar = () => {
+      const avatarNow = Date.now();
+      if (window.__maamAvatarData && avatarNow - (window.__maamAvatarCheckedAt || 0) < 120000) {
+        return window.__maamAvatarData;
+      }
       const selectors = [
         '[data-hatch-media-owner="avatar-layer"]',
         '[data-hatch-avatar-host]:not([data-hatch-avatar-host-hidden="true"]) img',
@@ -2173,6 +2328,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       if (!target) return window.__maamApiAvatar || window.__maamAvatarData || '';
       const srcKey = target.currentSrc || target.src || target.poster || '';
       if (srcKey && window.__maamAvatarKey === srcKey && window.__maamAvatarData) {
+        window.__maamAvatarCheckedAt = avatarNow;
         return window.__maamAvatarData;
       }
       try {
@@ -2202,6 +2358,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         if (dataUrl && dataUrl.startsWith('data:image/') && dataUrl.length < 60000) {
           window.__maamAvatarKey = srcKey;
           window.__maamAvatarData = dataUrl;
+          window.__maamAvatarCheckedAt = avatarNow;
           return dataUrl;
         }
       } catch (_) {}
@@ -2234,13 +2391,14 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       } catch (_) {}
 
       if (host.endsWith('hark.com')) {
-        const mDaily = bodyText.match(/(?:已使用每日上限的\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*of\s*daily\s*limit\s*used)/i);
-        const mMonthly = bodyText.match(/(?:已使用每月上限的\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*of\s*monthly\s*limit\s*used)/i);
+        const harkText = getBodyText();
+        const mDaily = harkText.match(/(?:已使用每日上限的\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*of\s*daily\s*limit\s*used)/i);
+        const mMonthly = harkText.match(/(?:已使用每月上限的\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*of\s*monthly\s*limit\s*used)/i);
         if (mDaily || mMonthly) {
           const dPct = mDaily ? Math.max(0, Math.min(100, Math.round(parseFloat(mDaily[1] || mDaily[2])))) : null;
           const mPct = mMonthly ? Math.max(0, Math.min(100, Math.round(parseFloat(mMonthly[1] || mMonthly[2])))) : null;
-          const mDailyReset = bodyText.match(/(?:每日重置|Daily reset)[\s:：·]*([^\n\r]{2,28})/i);
-          const mMonthlyReset = bodyText.match(/(?:每月重置|Monthly reset)[\s:：·]*([^\n\r]{2,28})/i);
+          const mDailyReset = harkText.match(/(?:每日重置|Daily reset)[\s:：·]*([^\n\r]{2,28})/i);
+          const mMonthlyReset = harkText.match(/(?:每月重置|Monthly reset)[\s:：·]*([^\n\r]{2,28})/i);
           const fmtDomReset = (m) => {
             if (!m || !m[1]) return null;
             const s = m[1].trim();
@@ -2308,109 +2466,133 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       if (!window.__maamApiEmail && typeof window.__maamRefreshIdentity === 'function') {
         window.__maamRefreshIdentity();
       }
-      if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {
+      if (
+        window.__maamAutoApprove === true &&
+        typeof window.__maamScanAutoApprove === 'function' &&
+        (
+          document.visibilityState !== 'hidden' ||
+          (window.__maamGroupJobs && Object.keys(window.__maamGroupJobs).length > 0) ||
+          (window.__maamWebReplyTracker && window.__maamWebReplyTracker.pending)
+        )
+      ) {
         window.__maamScanAutoApprove();
       }
     }
 
-    const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
-    const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|cue\.im|manus\.im|meta\.com|facebook\.com)$/i;
-    const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
-    const candidates = [];
-    const pushRawEmails = (raw) => {
-      if (typeof raw !== 'string' || !raw.includes('@')) return;
-      const m = raw.match(re);
-      if (m) candidates.push(...m);
-    };
-    if (window.__maamApiEmail) candidates.push(window.__maamApiEmail);
+    const emailNow = Date.now();
+    let foundEmail = '';
+    if (
+      window.__maamCachedProbeEmail &&
+      (!window.__maamApiEmail || window.__maamCachedProbeEmail === window.__maamApiEmail) &&
+      window.__maamCachedEmailOrigin === location.origin &&
+      emailNow - (window.__maamEmailScanAt || 0) < 120000
+    ) {
+      foundEmail = window.__maamCachedProbeEmail;
+    } else {
+      const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
+      const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|cue\.im|manus\.im|meta\.com|facebook\.com)$/i;
+      const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+      const candidates = [];
+      const pushRawEmails = (raw) => {
+        if (typeof raw !== 'string' || !raw.includes('@')) return;
+        const m = raw.match(re);
+        if (m) candidates.push(...m);
+      };
+      if (window.__maamApiEmail) candidates.push(window.__maamApiEmail);
 
-    try {
-      if (Array.isArray(self.__next_f)) {
-        const nfLen = self.__next_f.length;
-        if (window.__maamNextFLen !== nfLen) {
-          window.__maamNextFLen = nfLen;
-          const nfEmails = [];
-          let nfName = window.__maamNextFName || '';
-          const badNameRe = /^(?:Meta|Muse|Hark|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|待登录账号|已登录账号|通用|设置)$/i;
-          const keyedEmailRe = /\\?"(?:email|user_email|userEmail|contact_email|contactEmail|primary_email|primaryEmail|email_address|emailAddress|billing_email|billingEmail|customer_email|customerEmail|login_email|loginEmail|account_email|accountEmail|verified_email|verifiedEmail|display_label|displayLabel|contact_point|contactPoint)\\?"\s*:\s*\\?"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\\?"/g;
-          const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"([^"\\]{2,60})\\?"/g;
-          for (let i = 0; i < nfLen; i++) {
-            const entry = self.__next_f[i];
-            const chunkStr = Array.isArray(entry) && typeof entry[1] === 'string'
-              ? entry[1]
-              : (typeof entry === 'string' ? entry : '');
-            if (!chunkStr) continue;
-            if (chunkStr.includes('@') && chunkStr.length < 180000) {
-              let km;
-              while ((km = keyedEmailRe.exec(chunkStr)) !== null) nfEmails.push(km[1]);
-              if (nfEmails.length === 0) {
-                const gm = chunkStr.match(re);
-                if (gm) nfEmails.push(...gm);
+      try {
+        if (Array.isArray(self.__next_f)) {
+          const nfLen = self.__next_f.length;
+          if (window.__maamNextFLen !== nfLen) {
+            window.__maamNextFLen = nfLen;
+            const nfEmails = [];
+            let nfName = window.__maamNextFName || '';
+            const badNameRe = /^(?:Meta|Muse|Hark|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|待登录账号|已登录账号|通用|设置)$/i;
+            const keyedEmailRe = /\\?"(?:email|user_email|userEmail|contact_email|contactEmail|primary_email|primaryEmail|email_address|emailAddress|billing_email|billingEmail|customer_email|customerEmail|login_email|loginEmail|account_email|accountEmail|verified_email|verifiedEmail|display_label|displayLabel|contact_point|contactPoint)\\?"\s*:\s*\\?"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\\?"/g;
+            const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"([^"\\]{2,60})\\?"/g;
+            for (let i = 0; i < nfLen; i++) {
+              const entry = self.__next_f[i];
+              const chunkStr = Array.isArray(entry) && typeof entry[1] === 'string'
+                ? entry[1]
+                : (typeof entry === 'string' ? entry : '');
+              if (!chunkStr) continue;
+              if (chunkStr.includes('@') && chunkStr.length < 180000) {
+                let km;
+                while ((km = keyedEmailRe.exec(chunkStr)) !== null) nfEmails.push(km[1]);
+                if (nfEmails.length === 0) {
+                  const gm = chunkStr.match(re);
+                  if (gm) nfEmails.push(...gm);
+                }
               }
-            }
-            if (!nfName && chunkStr.length < 180000 && /user_id|userId|viewer|profile|account|email/i.test(chunkStr)) {
-              const nm = keyedNameRe.exec(chunkStr);
-              keyedNameRe.lastIndex = 0;
-              if (nm && nm[1]) {
-                const cn = nm[1].replace(/\s+/g, ' ').trim();
-                if (cn.length >= 2 && cn.length <= 60 && !/^https?:\/\//i.test(cn) && !/^\d+$/.test(cn) && !badNameRe.test(cn)) {
-                  nfName = cn;
+              if (!nfName && chunkStr.length < 180000 && /user_id|userId|viewer|profile|account|email/i.test(chunkStr)) {
+                const nm = keyedNameRe.exec(chunkStr);
+                keyedNameRe.lastIndex = 0;
+                if (nm && nm[1]) {
+                  const cn = nm[1].replace(/\s+/g, ' ').trim();
+                  if (cn.length >= 2 && cn.length <= 60 && !/^https?:\/\//i.test(cn) && !/^\d+$/.test(cn) && !badNameRe.test(cn)) {
+                    nfName = cn;
+                  }
                 }
               }
             }
+            window.__maamNextFEmails = nfEmails;
+            if (nfName) window.__maamNextFName = nfName;
           }
-          window.__maamNextFEmails = nfEmails;
-          if (nfName) window.__maamNextFName = nfName;
-        }
-        if (Array.isArray(window.__maamNextFEmails)) {
-          candidates.push(...window.__maamNextFEmails);
-        }
-      }
-    } catch (_) {}
-
-    try {
-      if (window.__NEXT_DATA__ && typeof window.__NEXT_DATA__ === 'object') {
-        const nd = JSON.stringify(window.__NEXT_DATA__);
-        if (nd && nd.includes('@') && nd.length < 120000) pushRawEmails(nd);
-      }
-    } catch (_) {}
-
-    document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
-      const raw = (el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('href') || '').replace(/^mailto:/i, '');
-      pushRawEmails(raw);
-    });
-    const scanStorage = (store) => {
-      try {
-        for (let i = 0; i < store.length; i++) {
-          const k = store.key(i);
-          const val = k ? store.getItem(k) : '';
-          if (!val || val.length >= 12000) continue;
-          pushRawEmails(val);
-          if (val.includes('%40')) {
-            try { pushRawEmails(decodeURIComponent(val)); } catch (_) {}
+          if (Array.isArray(window.__maamNextFEmails)) {
+            candidates.push(...window.__maamNextFEmails);
           }
         }
       } catch (_) {}
-    };
-    scanStorage(localStorage);
-    scanStorage(sessionStorage);
-    try {
-      const rawCookie = document.cookie || '';
-      if (rawCookie.includes('@') || rawCookie.includes('%40')) {
-        pushRawEmails(rawCookie);
-        try { pushRawEmails(decodeURIComponent(rawCookie)); } catch (_) {}
-      }
-    } catch (_) {}
-    pushRawEmails(bodyText);
 
-    const validEmails = [];
-    for (const c of candidates) {
-      const clean = String(c || '').toLowerCase();
-      if (clean && !bad.test(clean) && !clean.endsWith('@example.com') && !clean.endsWith('@sentry.io') && !clean.endsWith('@wixpress.com')) {
-        if (!validEmails.includes(clean)) validEmails.push(clean);
+      try {
+        if (window.__NEXT_DATA__ && typeof window.__NEXT_DATA__ === 'object') {
+          const nd = JSON.stringify(window.__NEXT_DATA__);
+          if (nd && nd.includes('@') && nd.length < 120000) pushRawEmails(nd);
+        }
+      } catch (_) {}
+
+      document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
+        const raw = (el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('href') || '').replace(/^mailto:/i, '');
+        pushRawEmails(raw);
+      });
+      const scanStorage = (store) => {
+        try {
+          for (let i = 0; i < store.length; i++) {
+            const k = store.key(i);
+            const val = k ? store.getItem(k) : '';
+            if (!val || val.length >= 12000) continue;
+            pushRawEmails(val);
+            if (val.includes('%40')) {
+              try { pushRawEmails(decodeURIComponent(val)); } catch (_) {}
+            }
+          }
+        } catch (_) {}
+      };
+      scanStorage(localStorage);
+      scanStorage(sessionStorage);
+      try {
+        const rawCookie = document.cookie || '';
+        if (rawCookie.includes('@') || rawCookie.includes('%40')) {
+          pushRawEmails(rawCookie);
+          try { pushRawEmails(decodeURIComponent(rawCookie)); } catch (_) {}
+        }
+      } catch (_) {}
+      pushRawEmails(getBodyText());
+
+      const validEmails = [];
+      for (const c of candidates) {
+        const clean = String(c || '').toLowerCase();
+        if (clean && !bad.test(clean) && !clean.endsWith('@example.com') && !clean.endsWith('@sentry.io') && !clean.endsWith('@wixpress.com')) {
+          if (!validEmails.includes(clean)) validEmails.push(clean);
+        }
+      }
+      foundEmail = validEmails.find((e) => !providerMail.test(e)) || validEmails[0] || '';
+      if (foundEmail) {
+        window.__maamCachedProbeEmail = foundEmail;
+        window.__maamCachedEmailOrigin = location.origin;
+        window.__maamEmailScanAt = emailNow;
       }
     }
-    const foundEmail = validEmails.find((e) => !providerMail.test(e)) || validEmails[0] || '';
     const displayName = (window.__maamApiName || window.__maamNextFName || '').trim();
     return JSON.stringify({
       auth: true,
@@ -3026,7 +3208,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
     };
 
     if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {
-      if (window.__maamScanAutoApprove()) {
+      if (window.__maamScanAutoApprove() || (typeof window.__maamHasRecentAutoApprove === 'function' && window.__maamHasRecentAutoApprove())) {
         return JSON.stringify({ ok: false, status: 'no_composer', error: '' });
       }
     }
@@ -3746,7 +3928,7 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       return JSON.stringify({ state: 'waiting_approval', text: job.lastText || '', approval: interactiveInput });
     }
     if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {
-      if (window.__maamScanAutoApprove()) {
+      if (window.__maamScanAutoApprove() || (typeof window.__maamHasRecentAutoApprove === 'function' && window.__maamHasRecentAutoApprove())) {
         return JSON.stringify({ state: 'streaming', text: job.lastText || '' });
       }
     }
@@ -4850,7 +5032,7 @@ pub(super) fn build_group_sync_latest_js(
     if (matchOriginal) {
       const userSelector = '[data-message-author-role="user"], [data-role="user"], [data-testid*="user-message" i]';
       const users = Array.from(searchRoot.querySelectorAll(userSelector))
-        .filter((el) => !isExcluded(el) && isVisibleEl(el, 20, 12));
+        .filter((el) => !isExcluded(el) && isVisibleEl(el, 1, 1));
       const matches = users.filter((el) => rawQNorm && normWs(getNodeText(el)) === rawQNorm
         && !users.some((nested) => nested !== el && el.contains(nested) && normWs(getNodeText(nested)) === rawQNorm));
       if (matches.length !== 1) {
@@ -4865,8 +5047,8 @@ pub(super) fn build_group_sync_latest_js(
       }
       const assistantSelector = [...adapterAsst, '[data-message-author-role="assistant"]', '[data-role="assistant"]'].join(', ');
       const replies = Array.from(searchRoot.querySelectorAll(assistantSelector)).filter((el) =>
-        !isExcluded(el) && isVisibleEl(el, 20, 12) && !el.contains(anchor)
-        && (anchor.compareDocumentPosition(el) & 4)
+        !isExcluded(el) && isVisibleEl(el, 20, 12) && !el.contains(anchor) && !el.closest(userSelector)
+        && !el.querySelector(userSelector) && (anchor.compareDocumentPosition(el) & 4)
         && (!nextUser || (!el.contains(nextUser) && (el.compareDocumentPosition(nextUser) & 4))));
       const text = replies.filter((el) => !replies.some((other) => el !== other && other.contains(el)))
         .map((el) => cleanChrome(getNodeText(el))).filter(Boolean).join('\n\n');

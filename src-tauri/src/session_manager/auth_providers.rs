@@ -83,9 +83,66 @@ impl SessionManager {
           "doubao.com".to_string(),
           "www.doubao.com".to_string(),
           "api-normal.doubao.com".to_string(),
+          "accounts.doubao.com".to_string(),
         ],
       )
       .await
+  }
+
+  #[cfg(desktop)]
+  pub(super) async fn ensure_xiaodou_webview_cookies(&self, app: &AppHandle, key: &AccountKey) {
+    if !key.provider_id.is_xiaodou() {
+      return;
+    }
+    let hosts = vec![
+      "doubao.com".to_string(),
+      "www.doubao.com".to_string(),
+      "api-normal.doubao.com".to_string(),
+      "accounts.doubao.com".to_string(),
+    ];
+    #[cfg(target_os = "macos")]
+    let all_specs = {
+      let Ok(parsed_uuid) = Uuid::parse_str(&key.uuid) else {
+        return;
+      };
+      platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts)
+        .await
+        .unwrap_or_default()
+    };
+    #[cfg(windows)]
+    let all_specs = self
+      .read_windows_cookie_specs_for_hosts(app, key, hosts)
+      .await
+      .unwrap_or_default();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let all_specs: Vec<platform::ImportedCookieSpec> = Vec::new();
+
+    let missing = crate::protocol_xiaodou::collect_missing_xiaodou_root_cookies(&all_specs);
+    if missing.is_empty() {
+      return;
+    }
+    let Some((proxy_raw, profile_dir)) = ({
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .map(|a| {
+          (
+            a.proxy_url.clone().unwrap_or_default(),
+            locked.app_data_dir.join("profiles").join(&key.uuid),
+          )
+        })
+    }) else {
+      return;
+    };
+    let Ok(entry_url) = Url::parse("https://www.doubao.com/") else {
+      return;
+    };
+    let _ = self
+      .write_imported_cookies_to_store(app, key, &entry_url, &proxy_raw, &profile_dir, &missing, &[])
+      .await;
   }
 
   pub(super) fn clear_pending_cue_login(&self, uuid: &str) {
@@ -152,8 +209,11 @@ impl SessionManager {
 
     let entry_url = Url::parse("https://cue.im/").map_err(|_| "Cue 入口地址无效".to_string())?;
     let specs = crate::protocol_cue::build_cue_cookie_specs(clean_tok);
+    let clear_hosts = resolve_provider(&ProviderId::cue())
+      .map(|s| s.cookie_hosts())
+      .unwrap_or_default();
     self
-      .write_imported_cookies_to_store(app, &key, &entry_url, &proxy_raw, &profile_dir, &specs)
+      .write_imported_cookies_to_store(app, &key, &entry_url, &proxy_raw, &profile_dir, &specs, &clear_hosts)
       .await?;
 
     let resolved_id = identity.email.or(identity.name);
@@ -878,7 +938,7 @@ impl SessionManager {
       provider_id: ProviderId::cue(),
       uuid: uuid.to_string(),
     };
-    let (snap_opt, notify_msg) = {
+    let (snap_opt, notify_msg, desktop_action_target, acc_tz) = {
       let mut locked = self.inner.lock().await;
       let Some(acc) = locked
         .store
@@ -895,6 +955,7 @@ impl SessionManager {
         return;
       }
       let alias = acc.alias.clone();
+      let acc_tz = acc.timezone.clone();
 
       let has_inflight = self
         .direct_inflight_cancels
@@ -928,6 +989,7 @@ impl SessionManager {
 
       let mut dirty = false;
       let mut notify_msg: Option<(String, String)> = None;
+      let mut desktop_action_target: Option<(String, String)> = None;
       let chat = &mut locked.store.cue_direct_chats[pos];
       if let Some(tu) = thread_url.filter(|s| !s.trim().is_empty()) {
         if chat.thread_url.as_deref() != Some(tu.as_str()) {
@@ -995,9 +1057,15 @@ impl SessionManager {
               && clean_text != existing.content.trim()
               && clean_text.len() >= existing.content.trim().len()
             {
-              existing.content = clean_text;
+              existing.content = clean_text.clone();
               if !media.is_empty() {
                 existing.media = media;
+              }
+              if only_assistant_push
+                && m.role == "assistant"
+                && !crate::desktop_tools::parse_desktop_action_blocks(&existing.content).is_empty()
+              {
+                desktop_action_target = Some((existing.id.clone(), existing.content.clone()));
               }
               dirty = true;
             }
@@ -1079,8 +1147,15 @@ impl SessionManager {
           }
 
           let created_at_ms = if m.created_at_ms > 0 { m.created_at_ms } else { now_ms() };
+          let local_msg_id = format!("cue-{}", m.id);
+          if only_assistant_push
+            && m.role == "assistant"
+            && !crate::desktop_tools::parse_desktop_action_blocks(&clean_text).is_empty()
+          {
+            desktop_action_target = Some((local_msg_id.clone(), clean_text.clone()));
+          }
           chat.messages.push(GroupChatMessage {
-            id: format!("cue-{}", m.id),
+            id: local_msg_id,
             role: m.role.clone(),
             sender: if m.role == "assistant" {
               Some(key.clone())
@@ -1126,7 +1201,7 @@ impl SessionManager {
         return;
       }
       self.mark_store_dirty();
-      (Some(Self::snapshot_from_locked(&locked)), notify_msg)
+      (Some(Self::snapshot_from_locked(&locked)), notify_msg, desktop_action_target, acc_tz)
     };
 
     if let Some(snap) = snap_opt {
@@ -1143,6 +1218,25 @@ impl SessionManager {
             None,
           )
           .await;
+      }
+      if let Some((mid, raw_reply)) = desktop_action_target {
+        let mgr_act = Arc::clone(self);
+        let app_act = app.clone();
+        let key_act = key.clone();
+        let proxy_act = proxy_url.cloned();
+        tauri::async_runtime::spawn(async move {
+          mgr_act
+            .handle_direct_reply_desktop_actions(
+              &app_act,
+              &key_act,
+              &proxy_act,
+              &acc_tz,
+              "",
+              &mid,
+              &raw_reply,
+            )
+            .await;
+        });
       }
     }
   }
@@ -1907,8 +2001,11 @@ impl SessionManager {
         }
         let entry_url =
           Url::parse("https://www.doubao.com/").map_err(|_| "小豆地址无效".to_string())?;
+        let clear_hosts = resolve_provider(&ProviderId::xiaodou())
+          .map(|s| s.cookie_hosts())
+          .unwrap_or_default();
         let win_cold_summary = self
-          .write_imported_cookies_to_store(app, &key, &entry_url, &proxy_raw, &profile_dir, &cookies)
+          .write_imported_cookies_to_store(app, &key, &entry_url, &proxy_raw, &profile_dir, &cookies, &clear_hosts)
           .await?;
         #[cfg(desktop)]
         if let Some(summary) = win_cold_summary {
@@ -2017,6 +2114,9 @@ impl SessionManager {
     }
     let entry_url =
       Url::parse("https://www.doubao.com/").map_err(|_| "小豆地址无效".to_string())?;
+    let clear_hosts = resolve_provider(&ProviderId::xiaodou())
+      .map(|s| s.cookie_hosts())
+      .unwrap_or_default();
     let win_cold_summary = self
       .write_imported_cookies_to_store(
         app,
@@ -2025,6 +2125,7 @@ impl SessionManager {
         &proxy_raw,
         &profile_dir,
         &res.cookies,
+        &clear_hosts,
       )
       .await?;
     #[cfg(desktop)]

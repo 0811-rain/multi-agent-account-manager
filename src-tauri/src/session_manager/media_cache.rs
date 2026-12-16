@@ -124,7 +124,7 @@ impl SessionManager {
     "bin"
   }
 
-  pub(super) fn mime_from_cache_filename(filename: &str) -> &'static str {
+  pub(crate) fn mime_from_cache_filename(filename: &str) -> &'static str {
     let ext = filename
       .rsplit_once('.')
       .map(|(_, e)| e.to_ascii_lowercase())
@@ -721,7 +721,15 @@ impl SessionManager {
       let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
       let cache_path = cache_dir.join(&cache_name);
       std::fs::write(&cache_path, &bytes).map_err(|e| format!("缓存上传附件「{}」失败: {e}", att.name))?;
-      let text_preview = Self::extract_utf8_text_preview(&bytes, mime_opt, Some(&att.name), &att.name);
+      let text_preview = att
+        .extracted_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(1_500).collect::<String>())
+        .or_else(|| Self::extract_utf8_text_preview(&bytes, mime_opt, Some(&att.name), &att.name))
+        .or_else(|| crate::doc_extract::extract_attachment_text(att))
+        .map(|s| s.chars().take(1_500).collect::<String>());
       let resolved_mime = mime_opt
         .map(ToString::to_string)
         .unwrap_or_else(|| Self::mime_from_cache_filename(&cache_name).to_string());
@@ -817,6 +825,7 @@ impl SessionManager {
                   size: meta.len() as usize,
                   data_base64: String::new(),
                   local_path: Some(raw_abs.to_string()),
+                  extracted_text: None,
                 },
                 abs_path,
               ));
@@ -850,6 +859,12 @@ impl SessionManager {
           size: bytes.len(),
           data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
           local_path: Some(path.to_string_lossy().to_string()),
+          extracted_text: item
+            .text_preview
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("本地大文件路径："))
+            .map(ToString::to_string),
         },
         path,
       ));
@@ -980,7 +995,18 @@ impl SessionManager {
       Some(mime_type.as_str()),
       Some(safe_name.as_str()),
       &safe_name,
-    );
+    )
+    .or_else(|| {
+      let tmp_att = crate::protocol_client::DirectUploadAttachment {
+        name: safe_name.clone(),
+        mime_type: mime_type.clone(),
+        data_base64: String::new(),
+        size: bytes.len(),
+        local_path: Some(path.to_string_lossy().into_owned()),
+        extracted_text: None,
+      };
+      crate::doc_extract::extract_attachment_text(&tmp_att)
+    });
     Ok(CachedMediaPayload {
       filename: safe_name,
       mime_type,

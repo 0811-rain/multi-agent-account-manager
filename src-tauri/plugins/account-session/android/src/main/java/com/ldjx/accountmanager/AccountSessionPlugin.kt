@@ -157,6 +157,7 @@ class ImportProfileCookiesArgs {
     var url: String = ""
     var cookies: Array<String> = emptyArray()
     var cookieSpecs: Array<MobileCookieSpecArg> = emptyArray()
+    var clearHosts: Array<String> = emptyArray()
 }
 
 @InvokeArg
@@ -491,12 +492,45 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     return@runOnUiThread
                 }
                 RecentAccountPages.discardProfile(args.uuid)
-                val remaining = AtomicInteger(pairs.size)
-                for ((targetUrl, header) in pairs) {
-                    cookieManager.setCookie(targetUrl, header) {
-                        if (remaining.decrementAndGet() == 0) {
-                            cookieManager.flush()
-                            invoke.resolve(JSObject())
+                val clearOps = ArrayList<Pair<String, String>>()
+                for (rawHost in args.clearHosts) {
+                    val host = rawHost.trim().trimStart('.').lowercase()
+                    if (host.isEmpty() || host.contains('/') || host.contains(' ')) continue
+                    val hostUrl = "https://$host/"
+                    val existing = cookieManager.getCookie(hostUrl)
+                    if (!existing.isNullOrBlank()) {
+                        for (part in existing.split(';')) {
+                            val eq = part.indexOf('=')
+                            if (eq <= 0) continue
+                            val cname = part.substring(0, eq).trim()
+                            if (cname.isEmpty()) continue
+                            clearOps.add(Pair(hostUrl, "$cname=; Path=/; Max-Age=0"))
+                            if (!cname.startsWith("__Host-")) {
+                                clearOps.add(Pair(hostUrl, "$cname=; Domain=.$host; Path=/; Max-Age=0"))
+                            }
+                        }
+                    }
+                }
+                val writeNewPairs = {
+                    val remaining = AtomicInteger(pairs.size)
+                    for ((targetUrl, header) in pairs) {
+                        cookieManager.setCookie(targetUrl, header) {
+                            if (remaining.decrementAndGet() == 0) {
+                                cookieManager.flush()
+                                invoke.resolve(JSObject())
+                            }
+                        }
+                    }
+                }
+                if (clearOps.isEmpty()) {
+                    writeNewPairs()
+                } else {
+                    val clearRemaining = AtomicInteger(clearOps.size)
+                    for ((clearUrl, clearHeader) in clearOps) {
+                        cookieManager.setCookie(clearUrl, clearHeader) {
+                            if (clearRemaining.decrementAndGet() == 0) {
+                                writeNewPairs()
+                            }
                         }
                     }
                 }
@@ -529,7 +563,13 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     invoke.reject(AccountSessionLanguage.text("系统 WebView 不支持 MULTI_PROFILE", "System WebView does not support MULTI_PROFILE"))
                     return@runOnUiThread
                 }
-                val cookieManager = ProfileStore.getInstance().getProfile(args.uuid)?.cookieManager
+                val profileStore = ProfileStore.getInstance()
+                val cookieManager = profileStore.getProfile(args.uuid)?.cookieManager
+                    ?: if (profileStore.allProfileNames.contains(args.uuid)) {
+                        profileStore.getOrCreateProfile(args.uuid).cookieManager
+                    } else {
+                        null
+                    }
                 val arr = JSArray()
                 val allowedSet = args.allowedHosts
                     .map { it.trim().trimStart('.').lowercase() }
@@ -1018,6 +1058,42 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.reject(error.message ?: AccountSessionLanguage.text("保存文件失败", "Could not save file"))
             }
         }
+    }
+
+    @Command
+    fun getDeviceIdentity(invoke: Invoke) {
+        val context = activity.applicationContext
+        val rawId = try {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val deviceId = if (rawId.isNotEmpty() && !rawId.equals("9774d56d682e549c", ignoreCase = true)) {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("diehao-dev-v1:android:$rawId".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            "dev_and_${digest.take(24)}"
+        } else {
+            ""
+        }
+        val manufacturer = (Build.MANUFACTURER ?: "").trim()
+        val model = (Build.MODEL ?: "").trim()
+        val rawName = when {
+            manufacturer.isEmpty() -> model
+            model.isEmpty() -> manufacturer
+            model.startsWith(manufacturer, ignoreCase = true) -> model
+            else -> "$manufacturer $model"
+        }.trim()
+        val deviceName = if (rawName.isNotEmpty()) {
+            rawName.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }
+        } else {
+            "Android"
+        }
+        val ret = JSObject().apply {
+            put("deviceId", deviceId)
+            put("deviceName", deviceName)
+        }
+        invoke.resolve(ret)
     }
 
     @Command

@@ -214,6 +214,7 @@ pub fn build_desktop_control_prompt_with_hosts(
   format!(
     "[电脑控制协议]\n\
 {host_section}\n\
+重要：严禁只口头回复「我来看看/我来查一下」就结束！只要用户要求查看或操作电脑，必须在本次回复中直接输出 ```diehao-desktop 代码块，否则叠号不会执行任何工具。\n\
 查看目录或读写文件优先使用 desktop_file，仅在必要时使用与目标系统匹配的 desktop_shell。\n\
 你已连接用户授权的「叠号桌面控制器」，仅当用户明确要求查看或操作电脑时使用。如需调用工具，请在回复中输出一个或多个 ```diehao-desktop 代码块（每块内为 JSON，支持对象或对象数组），系统会自动执行并把结果/截图回传给你继续完成任务；普通问答请勿输出该代码块。\n\
 非侵入优先原则：\n\
@@ -253,22 +254,28 @@ pub fn build_desktop_control_prompt() -> String {
   build_desktop_control_prompt_with_hosts(Some(os_label), &[])
 }
 
-#[cfg_attr(desktop, allow(dead_code))]
-pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, String)]) -> String {
-  let hosts_json = serde_json::to_string(
-    &remote_hosts
-      .iter()
-      .map(|(id, name, plat)| json!({ "id": id, "name": name, "platform": plat }))
-      .collect::<Vec<_>>(),
-  )
-  .unwrap_or_else(|_| "[]".to_string());
-  let protocol_hint = build_desktop_control_prompt_with_hosts(None, remote_hosts);
+pub fn build_webview_desktop_bridge_js(
+  local_os: Option<&str>,
+  remote_hosts: &[(String, String, String)],
+  is_desktop: bool,
+) -> String {
+  let mut host_items: Vec<Value> = Vec::new();
+  if let Some(os) = local_os {
+    host_items.push(json!({ "id": "__local__", "name": "本机", "platform": os }));
+  }
+  for (id, name, plat) in remote_hosts {
+    host_items.push(json!({ "id": id, "name": name, "platform": plat }));
+  }
+  let hosts_json = serde_json::to_string(&host_items).unwrap_or_else(|_| "[]".to_string());
+  let protocol_hint = build_desktop_control_prompt_with_hosts(local_os, remote_hosts);
   let protocol_json = serde_json::to_string(&protocol_hint).unwrap_or_else(|_| "\"\"".to_string());
+  let desktop_flag = if is_desktop { "true" } else { "false" };
   format!(
     r#"(function() {{
   try {{
     var hosts = {hosts_json};
     var protocolHint = {protocol_json};
+    var isDesktop = {desktop_flag};
     window.__diehaoDesktopHosts = hosts;
     window.__diehaoDesktopProtocolHint = protocolHint;
     if (window.__diehaoUpdateHosts) {{
@@ -278,11 +285,130 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
 
     var TOOL_RE = /^desktop_(ui_tree|screenshot|mouse|keyboard|clipboard|open|file|send_file|shell|browser)$/i;
     var READ_ONLY_TOOLS = new Set(['desktop_ui_tree', 'desktop_screenshot', 'desktop_browser']);
+    var RESULT_MARKERS = ['[本机桌面控制执行结果]', '[远程电脑执行结果]'];
     var pendingRequests = new Map();
     var processedEls = new WeakSet();
     var baselineEls = new WeakSet();
     var blockTimers = new WeakMap();
+    var executedFingerprints = new Set();
+    var inFlightJson = new Set();
+    var lastExecAtByJson = new Map();
+    var lastHref = String(window.location && window.location.href || '');
+    var baselineUntil = Date.now() + 2500;
+    var loadedStorageKey = '';
     var reqSeq = 0;
+
+    function getStorageKey() {{
+      var p = '';
+      try {{ p = String(window.location && window.location.pathname || ''); }} catch (_) {{}}
+      return '__dh_desktop_exec_v1:' + p;
+    }}
+
+    function loadPersistedFingerprints() {{
+      var key = getStorageKey();
+      if (key === loadedStorageKey) return;
+      loadedStorageKey = key;
+      try {{
+        var raw = window.sessionStorage && window.sessionStorage.getItem(key);
+        if (!raw) return;
+        var list = JSON.parse(raw);
+        if (Array.isArray(list)) {{
+          for (var i = 0; i < list.length; i++) {{
+            if (typeof list[i] === 'string' && list[i]) executedFingerprints.add(list[i]);
+          }}
+        }}
+      }} catch (_) {{}}
+    }}
+
+    function persistFingerprints() {{
+      var key = getStorageKey();
+      try {{
+        if (!window.sessionStorage) return;
+        var arr = Array.from(executedFingerprints);
+        if (arr.length > 200) arr = arr.slice(arr.length - 200);
+        window.sessionStorage.setItem(key, JSON.stringify(arr));
+      }} catch (_) {{}}
+    }}
+
+    function markFingerprintExecuted(fp) {{
+      if (!fp) return;
+      loadPersistedFingerprints();
+      executedFingerprints.add(fp);
+      persistFingerprints();
+    }}
+
+    function syncRouteBaseline() {{
+      var curHref = '';
+      try {{ curHref = String(window.location && window.location.href || ''); }} catch (_) {{}}
+      if (curHref && curHref !== lastHref) {{
+        lastHref = curHref;
+        baselineUntil = Date.now() + 2500;
+      }}
+      loadPersistedFingerprints();
+    }}
+
+    function findMessageAnchor(el) {{
+      var cur = el ? el.parentElement : null;
+      var msgBox = null;
+      while (cur && cur !== document.body && cur !== document.documentElement) {{
+        var mid = (cur.getAttribute && (
+          cur.getAttribute('data-message-id') ||
+          cur.getAttribute('data-msg-id') ||
+          cur.getAttribute('data-turn-id') ||
+          cur.getAttribute('data-id')
+        )) || '';
+        if (mid) return 'id:' + mid;
+        if (!msgBox && cur.id && !/^dh_/.test(cur.id)) return 'domid:' + cur.id;
+        var cls = typeof cur.className === 'string' ? cur.className : '';
+        if (!msgBox && (/message|turn|chat-item|bubble|assistant|prose|markdown/i.test(cls) || cur.tagName === 'ARTICLE')) {{
+          msgBox = cur;
+        }}
+        cur = cur.parentElement;
+      }}
+      var scope = msgBox || (el ? el.parentElement : null);
+      if (scope) {{
+        try {{
+          var clone = scope.cloneNode(true);
+          var rm = clone.querySelectorAll('pre, code, [data-dh-desktop-card], [data-dh-pill], button');
+          for (var i = 0; i < rm.length; i++) rm[i].remove();
+          var txt = (clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+          if (txt) return 'txt:' + txt;
+        }} catch (_) {{}}
+      }}
+      return 'root';
+    }}
+
+    function computeFingerprint(el, rawJson) {{
+      var path = '';
+      try {{ path = String(window.location && window.location.pathname || ''); }} catch (_) {{}}
+      return path + '|' + findMessageAnchor(el) + '|' + rawJson;
+    }}
+
+    function hasBridgeResultAfter(el) {{
+      if (!el || !document.body || typeof document.createTreeWalker !== 'function') return false;
+      try {{
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+        var node;
+        while ((node = walker.nextNode())) {{
+          var val = node.nodeValue;
+          if (!val) continue;
+          var hit = false;
+          for (var i = 0; i < RESULT_MARKERS.length; i++) {{
+            if (val.indexOf(RESULT_MARKERS[i]) !== -1) {{ hit = true; break; }}
+          }}
+          if (!hit) continue;
+          var parentEl = node.parentElement;
+          if (!parentEl || isEditable(parentEl)) continue;
+          if (parentEl.closest && parentEl.closest('[data-dh-desktop-card], [data-dh-pill]')) continue;
+          if (el.compareDocumentPosition(parentEl) & Node.DOCUMENT_POSITION_FOLLOWING) {{
+            return true;
+          }}
+        }}
+      }} catch (_) {{}}
+      return false;
+    }}
+
+    loadPersistedFingerprints();
 
     function isEditable(el) {{
       return !!(el && el.closest && el.closest('textarea, input, [contenteditable="true"]'));
@@ -292,6 +418,7 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
       if (!el || isEditable(el)) return null;
       var txt = (el.innerText || el.textContent || '').trim();
       if (!txt || txt.length > 20000) return null;
+      txt = txt.replace(/^(diehao[-_]desktop|jsonc?|javascript|txt)\s*\n+/i, '').trim();
       var startIdx = -1;
       for (var i = 0; i < txt.length; i++) {{
         var ch = txt[i];
@@ -333,7 +460,9 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
     function formatBatchSummary(items) {{
       return items.map(function(it) {{
         var t = String(it.tool || it.name || '').trim();
-        var a = it.args || it.arguments || {{}};
+        var a = (it.args && typeof it.args === 'object')
+          ? it.args
+          : ((it.arguments && typeof it.arguments === 'object') ? it.arguments : it);
         var tgt = it.target || it.device || it.host ? (' @ ' + (it.target || it.device || it.host)) : '';
         if (t === 'desktop_shell') return t + tgt + ': ' + String(a.command || '').slice(0, 60);
         if (t === 'desktop_file' || t === 'desktop_send_file') return t + tgt + ': ' + String(a.path || '');
@@ -341,17 +470,32 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
       }}).join('；');
     }}
 
-    function postToNative(requestId, rawJson) {{
+    function toUrlSafeB64(str) {{
+      var utf8 = unescape(encodeURIComponent(str));
+      return btoa(utf8).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }}
+
+    function postToNative(requestId, rawJson, approved) {{
+      if (isDesktop) {{
+        try {{
+          var url = 'diehao-desktop://action?id=' + encodeURIComponent(requestId)
+            + '&approved=' + (approved ? '1' : '0')
+            + '&payload=' + encodeURIComponent(toUrlSafeB64(rawJson));
+          window.location.href = url;
+          return true;
+        }} catch (_) {{}}
+      }}
       var payloadStr = JSON.stringify({{
         requestId: requestId,
-        rawJson: rawJson
+        rawJson: rawJson,
+        approved: !!approved
       }});
       if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.diehaoDesktop) {{
         window.webkit.messageHandlers.diehaoDesktop.postMessage(payloadStr);
         return true;
       }}
       if (window.__diehaoDesktop && typeof window.__diehaoDesktop.postAction === 'function') {{
-        window.__diehaoDesktop.postAction(requestId, rawJson, false);
+        window.__diehaoDesktop.postAction(requestId, rawJson, !!approved);
         return true;
       }}
       return false;
@@ -370,16 +514,32 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
       return card;
     }}
 
-    function triggerExecute(el, info) {{
+    function triggerExecute(el, info, approved, isManual) {{
+      var fp = computeFingerprint(el, info.rawJson);
+      if (!isManual) {{
+        if (hasBridgeResultAfter(el) || executedFingerprints.has(fp) || inFlightJson.has(info.rawJson)) {{
+          renderManualOrApproval(el, info, true);
+          return;
+        }}
+        var prevAt = lastExecAtByJson.get(info.rawJson) || 0;
+        if (prevAt > 0 && Date.now() - prevAt < 15000) {{
+          renderManualOrApproval(el, info, true);
+          return;
+        }}
+      }}
+      markFingerprintExecuted(fp);
+      inFlightJson.add(info.rawJson);
+      lastExecAtByJson.set(info.rawJson, Date.now());
       var reqId = 'dh_' + Date.now() + '_' + (++reqSeq);
       var card = ensureCardHost(el);
       card.innerHTML = '';
       var span = document.createElement('span');
-      span.textContent = '💻 正在远程电脑执行：' + formatBatchSummary(info.items) + ' …';
+      span.textContent = (isDesktop ? '💻 正在本机执行：' : '💻 正在远程电脑执行：') + formatBatchSummary(info.items) + ' …';
       card.appendChild(span);
-      pendingRequests.set(reqId, {{ card: card, info: info }});
-      if (!postToNative(reqId, info.rawJson)) {{
+      pendingRequests.set(reqId, {{ el: el, card: card, info: info, fp: fp }});
+      if (!postToNative(reqId, info.rawJson, approved)) {{
         pendingRequests.delete(reqId);
+        inFlightJson.delete(info.rawJson);
         card.textContent = '❌ 无法连接叠号原生控制桥';
       }}
     }}
@@ -389,16 +549,16 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
       card.innerHTML = '';
       var label = document.createElement('div');
       label.style.cssText = 'font-weight:600;margin-bottom:6px;word-break:break-word;';
-      label.textContent = (isBaseline ? '💻 电脑操作指令：' : '⚠️ 需原生弹窗确认在电脑执行：') + formatBatchSummary(info.items);
+      label.textContent = (isBaseline ? '💻 电脑操作指令：' : '⚠️ 需确认在电脑执行：') + formatBatchSummary(info.items);
       card.appendChild(label);
       var row = document.createElement('div');
       row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;';
       var btnOk = document.createElement('button');
       btnOk.type = 'button';
-      btnOk.textContent = isBaseline ? '在电脑上执行' : '请求执行';
+      btnOk.textContent = isBaseline ? '在电脑上执行' : '允许执行';
       btnOk.style.cssText = 'padding:5px 10px;border:none;border-radius:7px;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
       btnOk.onclick = function() {{
-        triggerExecute(el, info);
+        triggerExecute(el, info, true, true);
       }};
       var btnCancel = document.createElement('button');
       btnCancel.type = 'button';
@@ -413,31 +573,43 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
     }}
 
     function handleBlock(el, isInitialScan) {{
+      if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
+      syncRouteBaseline();
       if (processedEls.has(el)) return;
       var info = extractPayload(el);
       if (!info) return;
-      if (isInitialScan) {{
+      var fp = computeFingerprint(el, info.rawJson);
+      if (isInitialScan || baselineEls.has(el) || Date.now() < baselineUntil || hasBridgeResultAfter(el) || executedFingerprints.has(fp)) {{
         baselineEls.add(el);
         processedEls.add(el);
+        markFingerprintExecuted(fp);
         renderManualOrApproval(el, info, true);
         return;
       }}
-      if (baselineEls.has(el)) return;
       if (blockTimers.has(el)) {{
         clearTimeout(blockTimers.get(el));
       }}
       var timer = setTimeout(function() {{
         blockTimers.delete(el);
         if (processedEls.has(el) || !el.isConnected) return;
+        syncRouteBaseline();
         var latest = extractPayload(el);
         if (!latest) return;
+        var latestFp = computeFingerprint(el, latest.rawJson);
+        if (Date.now() < baselineUntil || hasBridgeResultAfter(el) || executedFingerprints.has(latestFp)) {{
+          baselineEls.add(el);
+          processedEls.add(el);
+          markFingerprintExecuted(latestFp);
+          renderManualOrApproval(el, latest, true);
+          return;
+        }}
         processedEls.add(el);
-        if (isReadOnlyBatch(latest.items)) {{
-          triggerExecute(el, latest);
+        if (isDesktop || isReadOnlyBatch(latest.items)) {{
+          triggerExecute(el, latest, isDesktop ? true : false, false);
         }} else {{
           renderManualOrApproval(el, latest, false);
         }}
-      }}, 1200);
+      }}, isDesktop ? 650 : 900);
       blockTimers.set(el, timer);
     }}
 
@@ -540,9 +712,17 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
     window.__diehaoOnDesktopResult = function(requestId, res) {{
       var entry = pendingRequests.get(requestId);
       pendingRequests.delete(requestId);
+      if (entry && entry.info && entry.info.rawJson) {{
+        inFlightJson.delete(entry.info.rawJson);
+        lastExecAtByJson.set(entry.info.rawJson, Date.now());
+      }}
+      if (res && res.needsApproval && entry && entry.el && entry.info) {{
+        renderManualOrApproval(entry.el, entry.info, false);
+        return;
+      }}
       var summary = (res && res.summaryText) ? String(res.summaryText) : '已执行完成';
       var ok = !!(res && res.ok);
-      var hostName = (res && res.hostName) ? String(res.hostName) : '远程电脑';
+      var hostName = (res && res.hostName) ? String(res.hostName) : (isDesktop ? '本机' : '远程电脑');
       if (entry && entry.card) {{
         var card = entry.card;
         card.innerHTML = '';
@@ -577,21 +757,24 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
       if (!document.body) return;
       var old = document.querySelector('[data-dh-pill]');
       if (old) old.remove();
+      if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
       var pill = document.createElement('div');
       pill.setAttribute('data-dh-pill', '1');
       pill.style.cssText = 'position:fixed;top:10px;right:10px;z-index:99999;font-family:-apple-system,BlinkMacSystemFont,sans-serif;';
       var btn = document.createElement('button');
       btn.type = 'button';
-      btn.textContent = '💻 ' + window.__diehaoDesktopHosts.length + '台电脑在线';
-      btn.style.cssText = 'padding:4px 9px;border-radius:999px;border:1px solid rgba(37,99,235,0.35);background:rgba(255,255,255,0.9);backdrop-filter:blur(8px);color:#1d4ed8;font-size:11px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,0.08);cursor:pointer;';
+      btn.textContent = isDesktop && window.__diehaoDesktopHosts.length === 1
+        ? '💻 控电脑已开启'
+        : ('💻 ' + window.__diehaoDesktopHosts.length + '台电脑在线');
+      btn.style.cssText = 'padding:4px 9px;border-radius:999px;border:1px solid rgba(37,99,235,0.35);background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);color:#1d4ed8;font-size:11px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,0.08);cursor:pointer;';
       var pop = document.createElement('div');
-      pop.style.cssText = 'display:none;margin-top:6px;width:230px;padding:10px;border-radius:12px;border:1px solid #e2e8f0;background:#fff;box-shadow:0 8px 24px rgba(15,23,42,0.16);color:#0f172a;font-size:12px;';
+      pop.style.cssText = 'display:none;margin-top:6px;width:248px;padding:10px;border-radius:12px;border:1px solid #e2e8f0;background:#fff;box-shadow:0 8px 24px rgba(15,23,42,0.16);color:#0f172a;font-size:12px;';
       btn.onclick = function() {{
         pop.style.display = pop.style.display === 'none' ? 'block' : 'none';
       }};
       var popTitle = document.createElement('div');
       popTitle.style.cssText = 'font-weight:600;margin-bottom:4px;';
-      popTitle.textContent = '可远程操控的在线电脑';
+      popTitle.textContent = '可操控电脑设备';
       pop.appendChild(popTitle);
       window.__diehaoDesktopHosts.forEach(function(h) {{
         var row = document.createElement('div');
@@ -599,9 +782,13 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
         row.textContent = '• ' + String(h.name || '') + ' (' + String(h.platform || '') + ')';
         pop.appendChild(row);
       }});
+      var tipRow = document.createElement('div');
+      tipRow.style.cssText = 'margin-top:6px;font-size:11px;color:#64748b;line-height:1.4;';
+      tipRow.textContent = '网页 AI 输出 ```diehao-desktop 代码块后，叠号将自动截获执行并回传结果。';
+      pop.appendChild(tipRow);
       var injectBtn = document.createElement('button');
       injectBtn.type = 'button';
-      injectBtn.textContent = '插入控电脑指令到输入框';
+      injectBtn.textContent = '注入控电脑协议到当前输入框';
       injectBtn.style.cssText = 'margin-top:8px;width:100%;padding:6px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
       injectBtn.onclick = function() {{
         var inp = findChatInput();
@@ -618,32 +805,50 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
 
     window.__diehaoUpdateHosts = function(newHosts, newHint) {{
       window.__diehaoDesktopHosts = newHosts || [];
-      if (newHint) window.__diehaoDesktopProtocolHint = newHint;
+      if (typeof newHint === 'string') window.__diehaoDesktopProtocolHint = newHint;
       ensureBadge();
-      scanAll(false);
+      scanAll(true);
     }};
 
     function start() {{
       ensureBadge();
       scanAll(true);
+      var pendingBlocks = new Set();
+      var flushTimer = null;
+      var scheduleBlock = function(el) {{
+        if (!el || !el.isConnected) return;
+        pendingBlocks.add(el);
+        if (flushTimer) return;
+        flushTimer = setTimeout(function() {{
+          flushTimer = null;
+          var list = Array.from(pendingBlocks);
+          pendingBlocks.clear();
+          for (var i = 0; i < list.length; i++) {{
+            if (list[i] && list[i].isConnected) {{
+              handleBlock(list[i], false);
+            }}
+          }}
+        }}, 150);
+      }};
       var observer = new MutationObserver(function(mutations) {{
+        if (!window.__diehaoDesktopHosts || !window.__diehaoDesktopHosts.length) return;
         for (var i = 0; i < mutations.length; i++) {{
           var m = mutations[i];
           if (m.type === 'characterData') {{
             var p = m.target && m.target.parentElement;
             var block = p && p.closest ? p.closest('pre, code') : null;
-            if (block) handleBlock(block.closest('pre') || block, false);
+            if (block) scheduleBlock(block.closest('pre') || block);
           }} else if (m.addedNodes && m.addedNodes.length) {{
             for (var j = 0; j < m.addedNodes.length; j++) {{
               var node = m.addedNodes[j];
               if (node.nodeType !== 1) continue;
               if (node.matches && node.matches('pre, code')) {{
-                handleBlock(node.closest('pre') || node, false);
+                scheduleBlock(node.closest('pre') || node);
               }}
               var inner = node.querySelectorAll ? node.querySelectorAll('pre, code') : [];
               for (var k = 0; k < inner.length; k++) {{
                 if (inner[k].tagName === 'CODE' && inner[k].closest('pre')) continue;
-                handleBlock(inner[k], false);
+                scheduleBlock(inner[k]);
               }}
             }}
           }}
@@ -663,6 +868,11 @@ pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, S
   }} catch (_) {{}}
 }})();"#,
   )
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+pub fn build_mobile_webview_desktop_bridge_js(remote_hosts: &[(String, String, String)]) -> String {
+  build_webview_desktop_bridge_js(None, remote_hosts, false)
 }
 
 fn is_known_desktop_tool(name: &str) -> bool {
@@ -697,11 +907,28 @@ fn push_parsed_desktop_value(val: Value, out: &mut Vec<ParsedDesktopAction>) {
     if tool.is_empty() {
       continue;
     }
-    let args = item
+    let args = match item
       .get("args")
       .or_else(|| item.get("arguments"))
+      .filter(|v| v.is_object())
       .cloned()
-      .unwrap_or_else(|| json!({}));
+    {
+      Some(obj) => obj,
+      None => {
+        let mut flat = serde_json::Map::new();
+        if let Some(obj) = item.as_object() {
+          for (k, v) in obj {
+            if !matches!(
+              k.as_str(),
+              "tool" | "name" | "target" | "device" | "host" | "args" | "arguments"
+            ) {
+              flat.insert(k.clone(), v.clone());
+            }
+          }
+        }
+        Value::Object(flat)
+      }
+    };
     let target = item
       .get("target")
       .or_else(|| item.get("device"))
@@ -2784,6 +3011,15 @@ mod tests {
     assert_eq!(parsed[1].args["target"], "Calculator");
     assert_eq!(parsed[2].tool, "desktop_shell");
     assert_eq!(parsed[2].args["command"], "ls ~/Desktop");
+
+    let flat_text = r#"```diehao-desktop
+{"tool": "desktop_shell", "command": "ls -1 ~/Desktop", "timeout": 15}
+```"#;
+    let flat_parsed = parse_desktop_action_blocks(flat_text);
+    assert_eq!(flat_parsed.len(), 1);
+    assert_eq!(flat_parsed[0].tool, "desktop_shell");
+    assert_eq!(flat_parsed[0].args["command"], "ls -1 ~/Desktop");
+    assert_eq!(flat_parsed[0].args["timeout"], 15);
   }
 
   #[test]
@@ -2797,5 +3033,19 @@ mod tests {
     assert_eq!(next_chat_desktop_step(key, 0), Some(1));
     assert_eq!(next_chat_desktop_step(key, 0), Some(2));
     assert_eq!(next_chat_desktop_step(key, 0), Some(3));
+  }
+
+  #[test]
+  fn webview_desktop_bridge_contains_rerender_and_history_dedup_guards() {
+    let js = build_webview_desktop_bridge_js(Some("macOS"), &[], true);
+    assert!(js.contains("hasBridgeResultAfter"));
+    assert!(js.contains("executedFingerprints"));
+    assert!(js.contains("__dh_desktop_exec_v1:"));
+    assert!(js.contains("baselineUntil"));
+    assert!(js.contains("inFlightJson"));
+    assert!(js.contains("pendingBlocks"));
+    assert!(js.contains("flushTimer"));
+    assert!(js.contains("scanAll(true);"));
+    assert!(!js.contains("scanAll(false)"));
   }
 }

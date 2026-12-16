@@ -989,6 +989,7 @@ pub fn is_im_admin(cfg: &ImChannelConfig, sender_id: &str) -> bool {
 pub struct ImChannelRuntime {
   statuses: StdMutex<HashMap<String, ImChannelRuntimeStatus>>,
   workers: StdMutex<HashMap<String, watch::Sender<bool>>>,
+  last_sinks: StdMutex<HashMap<String, OutboundSink>>,
   generation: AtomicU64,
   inbound_sem: Arc<Semaphore>,
 }
@@ -998,6 +999,7 @@ impl ImChannelRuntime {
     Arc::new(Self {
       statuses: StdMutex::new(HashMap::new()),
       workers: StdMutex::new(HashMap::new()),
+      last_sinks: StdMutex::new(HashMap::new()),
       generation: AtomicU64::new(0),
       inbound_sem: Arc::new(Semaphore::new(8)),
     })
@@ -1056,6 +1058,36 @@ impl ImChannelRuntime {
         st.running = false;
         st.connected = false;
         st.state_label = "已停止".to_string();
+      }
+    }
+    if let Ok(mut sinks) = self.last_sinks.lock() {
+      sinks.clear();
+    }
+  }
+
+  pub async fn push_to_bound_group_channels(
+    &self,
+    configs: &[ImChannelConfig],
+    group_id: &str,
+    text: &str,
+  ) {
+    let sinks: Vec<OutboundSink> = {
+      let Ok(map) = self.last_sinks.lock() else {
+        return;
+      };
+      configs
+        .iter()
+        .filter(|cfg| {
+          cfg.enabled
+            && cfg.target_kind == ImChannelTargetKind::Group
+            && cfg.target_group_id.as_deref() == Some(group_id)
+        })
+        .filter_map(|cfg| map.get(&cfg.id).cloned())
+        .collect()
+    };
+    for sink in sinks {
+      if let Err(err) = sink.send_text(text).await {
+        eprintln!("[im_channel] 群汇报推送 IM 失败 ({group_id}): {err}");
       }
     }
   }
@@ -1159,6 +1191,10 @@ async fn handle_inbound_message(
     );
     let _ = sink.send_text(&reject).await;
     return;
+  }
+
+  if let Ok(mut map) = runtime.last_sinks.lock() {
+    map.insert(channel_id.clone(), sink.clone());
   }
 
   if let Some(cmd) = parse_im_command(&msg.text) {

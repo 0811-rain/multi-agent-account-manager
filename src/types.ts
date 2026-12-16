@@ -199,6 +199,7 @@ export interface ComputerUseSettings {
   appAllowlist: string[];
   allowRemoteControl?: boolean;
   localBrainAgentId?: string | null;
+  localBrainAgentKeys?: string[];
 }
 
 export interface RemoteHostPresence {
@@ -264,6 +265,47 @@ export interface McpToolTestResult {
   error?: string | null;
 }
 
+export type GatewayRoutingStrategy = "round_robin" | "failover";
+
+export interface LocalGatewayPool {
+  id: string;
+  name: string;
+  modelAlias: string;
+  enabled: boolean;
+  strategy: GatewayRoutingStrategy;
+  accountKeys: string[];
+}
+
+export interface LocalGatewayConfig {
+  enabled: boolean;
+  port: number;
+  allowLan: boolean;
+  apiKey: string;
+  pools: LocalGatewayPool[];
+}
+
+export interface LocalGatewayStatus {
+  supported: boolean;
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  allowLan: boolean;
+  apiKey: string;
+  baseUrl: string;
+  lanUrls: string[];
+  activePools: number;
+  totalRequests: number;
+  lastError?: string | null;
+}
+
+export interface LocalGatewayPoolTestResult {
+  ok: boolean;
+  accountLabel?: string | null;
+  replyPreview?: string | null;
+  latencyMs: number;
+  error?: string | null;
+}
+
 export interface AppSettings {
   minimizeToTray: boolean;
   globalShortcut: string;
@@ -290,7 +332,12 @@ export interface AppSettings {
   imChannels?: ImChannelConfig[];
   mcpServers?: McpServerConfig[];
   localMcp?: LocalMcpServerConfig;
+  localGateway?: LocalGatewayConfig;
   providerOrder?: string[];
+  translationEngine?: string;
+  translationTargetLang?: string;
+  translationSecondaryLang?: string;
+  translationMuseUuids?: string[];
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
@@ -423,6 +470,68 @@ export interface GroupMemberRole {
   member: AccountKey;
   role: string;
   cueAgentUid?: string | null;
+  workNote?: string;
+  workNoteUpdatedAtMs?: number;
+}
+
+export type GroupTaskCardStatus = "todo" | "in_progress" | "blocked" | "done";
+
+export interface TaskDeliverable {
+  id: string;
+  kind: "file" | "image" | "url" | "text" | string;
+  label: string;
+  pathOrUrl: string;
+  fromMember?: AccountKey | null;
+  fromName: string;
+  createdAtMs: number;
+}
+
+export interface GroupTaskCard {
+  id: string;
+  title: string;
+  status: GroupTaskCardStatus;
+  rootUserMsgId?: string | null;
+  currentOwner?: AccountKey | null;
+  currentOwnerName: string;
+  stepLabel: string;
+  hopCount: number;
+  templateId?: string | null;
+  templateStepIndex?: number | null;
+  deliverables?: TaskDeliverable[];
+  lastError?: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  lastNudgedAtMs?: number | null;
+  escalatedAtMs?: number | null;
+}
+
+export interface GroupRelayTemplateStep {
+  member: AccountKey;
+  stagePrompt: string;
+  expectedDeliverable: string;
+}
+
+export interface GroupRelayTemplate {
+  id: string;
+  name: string;
+  description: string;
+  steps: GroupRelayTemplateStep[];
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface GroupAutomationConfig {
+  stallRemindEnabled: boolean;
+  stallRemindMins: number;
+  stallEscalateMins: number;
+  dndEnabled: boolean;
+  dndStart: string;
+  dndEnd: string;
+  dailyReportEnabled: boolean;
+  dailyReportTime: string;
+  dailyReportUseBrain: boolean;
+  dailyReportPushIm: boolean;
+  lastDailyReportDate?: string | null;
 }
 
 export type GroupWorkflowMode = "parallel" | "review" | "a2a_relay" | "commander";
@@ -522,6 +631,7 @@ export interface DirectUploadAttachment {
   dataBase64: string;
   size: number;
   localPath?: string;
+  extractedText?: string;
 }
 
 export interface PickedLocalAttachment {
@@ -598,6 +708,11 @@ export interface GroupChatRecord {
   commander?: AccountKey | null;
   threadBindings?: GroupThreadBinding[];
   crossMemberContext?: boolean;
+  allowRelayReturn?: boolean;
+  maxRevisitsPerMember?: number;
+  taskCards?: GroupTaskCard[];
+  relayTemplates?: GroupRelayTemplate[];
+  automation?: GroupAutomationConfig;
 }
 
 export interface NoteRecord {
@@ -619,6 +734,40 @@ export interface CueDirectChatRecord {
   activeTopicTitle?: string | null;
   archivedTopics?: DirectChatTopic[];
   messages: GroupChatMessage[];
+}
+
+export interface CloudAccountSnapshot {
+  loggedIn: boolean;
+  serverUrl: string;
+  userId: string;
+  username: string;
+  deviceId: string;
+  plan: string;
+  planExpiresAtMs: number;
+  maxDevices: number;
+  loggedInAtMs: number;
+  isOfficial: boolean;
+}
+
+export interface CloudAccountDevicesResponse {
+  username: string;
+  plan: string;
+  planExpiresAtMs: number;
+  maxDevices: number;
+  devices: SelfHostedDeviceInfo[];
+}
+
+export interface ProLicenseStatusSnapshot {
+  enforced: boolean;
+  active: boolean;
+  mode: "licensed" | "preview" | "locked" | string;
+  deviceId: string;
+  plan?: string | null;
+  subject?: string | null;
+  expiresAtMs?: number | null;
+  features: string[];
+  error?: string | null;
+  policyNotice?: string | null;
 }
 
 export interface AccountPageError {
@@ -655,6 +804,7 @@ export interface ManagerSnapshot {
   dotBrowserWaitingUuid?: string | null;
   dotOauthAuthorizeUrl?: string | null;
   officialRelayUrl?: string | null;
+  officialServerUrl?: string | null;
   protocolCaptureEnabled?: boolean;
   customProviders?: CustomProviderRecord[];
   promptTemplates?: PromptTemplate[];
@@ -663,6 +813,8 @@ export interface ManagerSnapshot {
   localDeviceId?: string;
   localDeviceName?: string;
   remoteHosts?: RemoteHostPresence[];
+  remoteControlSyncAllowed?: boolean;
+  cloudAccount?: CloudAccountSnapshot;
 }
 
 export interface UpdateCheckResult {

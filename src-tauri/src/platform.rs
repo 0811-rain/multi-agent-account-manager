@@ -960,12 +960,12 @@ mod macos_nav_delegate {
   use objc2::rc::{Retained, Weak};
   use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, Sel};
   use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
-  use objc2_foundation::NSError;
+  use objc2_foundation::{NSError, NSString};
   use objc2_web_kit::WKWebView;
 
   struct MaamNavigationDelegateIvars {
     inner: Option<Weak<AnyObject>>,
-    on_fail: Box<dyn Fn()>,
+    on_fail: Option<Box<dyn Fn()>>,
   }
 
   define_class!(
@@ -1001,6 +1001,64 @@ mod macos_nav_delegate {
         std::ptr::null_mut()
       }
 
+      #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+      fn decide_policy_for_navigation_action(
+        &self,
+        webview: *mut AnyObject,
+        action: *mut AnyObject,
+        decision_handler: &block2::Block<dyn Fn(isize)>,
+      ) {
+        if !action.is_null() {
+          let can_download: Bool = unsafe {
+            msg_send![action, respondsToSelector: objc2::sel!(shouldPerformDownload)]
+          };
+          let should_download = if can_download.as_bool() {
+            let v: Bool = unsafe { msg_send![action, shouldPerformDownload] };
+            v.as_bool()
+          } else {
+            false
+          };
+          if !should_download {
+            let target_frame: Option<Retained<AnyObject>> =
+              unsafe { msg_send![action, targetFrame] };
+            if let Some(frame) = target_frame {
+              let is_main: Bool = unsafe { msg_send![&*frame, isMainFrame] };
+              if !is_main.as_bool() {
+                let req: Option<Retained<AnyObject>> = unsafe { msg_send![action, request] };
+                let url: Option<Retained<AnyObject>> =
+                  req.as_deref().and_then(|r| unsafe { msg_send![r, URL] });
+                let scheme_ns: Option<Retained<NSString>> =
+                  url.as_deref().and_then(|u| unsafe { msg_send![u, scheme] });
+                let allow = scheme_ns.is_some_and(|s| {
+                  matches!(
+                    s.to_string().to_ascii_lowercase().as_str(),
+                    "https" | "http" | "about" | "blob" | "data"
+                  )
+                });
+                decision_handler.call((if allow { 1 } else { 0 },));
+                return;
+              }
+            }
+          }
+        }
+        if let Some(inner) = self.ivars().inner.as_ref().and_then(Weak::load) {
+          let sel = objc2::sel!(webView:decidePolicyForNavigationAction:decisionHandler:);
+          let inner_responds: Bool = unsafe { msg_send![&*inner, respondsToSelector: sel] };
+          if inner_responds.as_bool() {
+            let _: () = unsafe {
+              msg_send![
+                &*inner,
+                webView: webview,
+                decidePolicyForNavigationAction: action,
+                decisionHandler: decision_handler
+              ]
+            };
+            return;
+          }
+        }
+        decision_handler.call((1,));
+      }
+
       #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
       fn did_fail_provisional_navigation(
         &self,
@@ -1011,7 +1069,9 @@ mod macos_nav_delegate {
         if !error.is_null() {
           let err = unsafe { &*error };
           if should_fail_macos_navigation(&err.domain().to_string(), err.code()) {
-            (self.ivars().on_fail)();
+            if let Some(on_fail) = &self.ivars().on_fail {
+              on_fail();
+            }
           }
         }
         if let Some(inner) = self.ivars().inner.as_ref().and_then(Weak::load) {
@@ -1035,7 +1095,9 @@ mod macos_nav_delegate {
         if !error.is_null() {
           let err = unsafe { &*error };
           if should_fail_macos_navigation(&err.domain().to_string(), err.code()) {
-            (self.ivars().on_fail)();
+            if let Some(on_fail) = &self.ivars().on_fail {
+              on_fail();
+            }
           }
         }
         if let Some(inner) = self.ivars().inner.as_ref().and_then(Weak::load) {
@@ -1069,20 +1131,22 @@ mod macos_nav_delegate {
           false
         };
         if is_proxy {
-          completion_handler.call((2, std::ptr::null_mut()));
-          (self.ivars().on_fail)();
-        } else {
-          completion_handler.call((1, std::ptr::null_mut()));
+          if let Some(on_fail) = &self.ivars().on_fail {
+            completion_handler.call((2, std::ptr::null_mut()));
+            on_fail();
+            return;
+          }
         }
+        completion_handler.call((1, std::ptr::null_mut()));
       }
     }
   );
 
   static PROXY_DELEGATE_ASSOC_KEY: u8 = 0;
 
-  pub(super) unsafe fn attach_macos_nav_failed_delegate(
+  pub(super) unsafe fn attach_macos_nav_delegate(
     view: &WKWebView,
-    on_failed: impl Fn() + Send + 'static,
+    on_failed: Option<Box<dyn Fn() + Send + 'static>>,
   ) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or_else(|| "当前不在 macOS 主线程".to_string())?;
     let prev: Option<Retained<AnyObject>> = msg_send![view, navigationDelegate];
@@ -1090,7 +1154,7 @@ mod macos_nav_delegate {
     let allocated = mtm.alloc::<MaamNavigationDelegateProxy>();
     let set = allocated.set_ivars(MaamNavigationDelegateIvars {
       inner,
-      on_fail: Box::new(on_failed),
+      on_fail: on_failed.map(|f| f as Box<dyn Fn()>),
     });
     let proxy: Retained<MaamNavigationDelegateProxy> = msg_send![super(set), init];
     objc2::ffi::objc_setAssociatedObject(
@@ -1554,9 +1618,9 @@ pub async fn is_macos_webview_loading(webview: &tauri::Webview) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub async fn on_macos_navigation_failed(
+pub async fn configure_macos_navigation_delegate(
   webview: &tauri::Webview,
-  on_failed: impl Fn() + Send + 'static,
+  on_failed: Option<Box<dyn Fn() + Send + 'static>>,
 ) -> Result<(), String> {
   use objc2_web_kit::WKWebView;
 
@@ -1564,13 +1628,23 @@ pub async fn on_macos_navigation_failed(
   webview
     .with_webview(move |platform_view| unsafe {
       let view: &WKWebView = &*platform_view.inner().cast();
-      let result = macos_nav_delegate::attach_macos_nav_failed_delegate(view, on_failed);
+      let result = macos_nav_delegate::attach_macos_nav_delegate(view, on_failed);
       let _ = sender.send(result);
     })
     .map_err(|err| format!("访问 macOS WebView 失败: {err}"))?;
   receiver
     .await
-    .map_err(|_| "注册 macOS WebView 导航失败回调中断".to_string())?
+    .map_err(|_| "注册 macOS WebView 导航代理中断".to_string())?
+}
+
+#[cfg(target_os = "macos")]
+pub fn attach_macos_popup_navigation_delegate(window: &tauri::WebviewWindow) {
+  use objc2_web_kit::WKWebView;
+
+  let _ = window.with_webview(|platform_view| unsafe {
+    let view: &WKWebView = &*platform_view.inner().cast();
+    let _ = macos_nav_delegate::attach_macos_nav_delegate(view, None);
+  });
 }
 
 #[cfg(target_os = "macos")]
@@ -2013,8 +2087,11 @@ pub async fn read_macos_cookies_for_url(
         return;
       };
       let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, main_thread) };
+      let cookie_store = unsafe { store.httpCookieStore() };
+      let store_holder = RefCell::new(Some(store));
       let sender = RefCell::new(Some(sender));
       let callback = block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+        let _keep_store = store_holder.borrow_mut().take();
         let now_ms = crate::storage::now_ms();
         let mut pairs = Vec::new();
         let mut metas = Vec::new();
@@ -2054,10 +2131,13 @@ pub async fn read_macos_cookies_for_url(
           let _ = sender.send(Ok((header, summary)));
         }
       });
-  unsafe { store.httpCookieStore().getAllCookies(&callback) };
+      unsafe { cookie_store.getAllCookies(&callback) };
     })
     .map_err(|_| "读取账号 Cookie 失败".to_string())?;
-  receiver.await.map_err(|_| "读取账号 Cookie 中断".to_string())?
+  tokio::time::timeout(std::time::Duration::from_secs(10), receiver)
+    .await
+    .map_err(|_| "读取账号 Cookie 超时".to_string())?
+    .map_err(|_| "读取账号 Cookie 中断".to_string())?
 }
 
 #[cfg(target_os = "macos")]
@@ -2065,6 +2145,7 @@ pub async fn write_macos_cookies_to_store(
   app: &tauri::AppHandle,
   uuid: Uuid,
   specs: &[ImportedCookieSpec],
+  clear_hosts: &[String],
 ) -> Result<(), String> {
   use objc2::runtime::AnyObject;
   use objc2::{AnyThread, MainThreadMarker};
@@ -2082,6 +2163,11 @@ pub async fn write_macos_cookies_to_store(
     return Ok(());
   }
   let specs_owned = specs.to_vec();
+  let clear_hosts_owned: Vec<String> = clear_hosts
+    .iter()
+    .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
+    .filter(|h| !h.is_empty())
+    .collect();
   let (sender, receiver) = tokio::sync::oneshot::channel();
   app
     .run_on_main_thread(move || {
@@ -2146,7 +2232,6 @@ pub async fn write_macos_cookies_to_store(
             match ss {
               "lax" => props.insert(NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteLax),
               "strict" => props.insert(NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict),
-              "none" => props.insert(NSHTTPCookieSameSitePolicy, ns_string!("none")),
               _ => {}
             }
           }
@@ -2158,7 +2243,7 @@ pub async fn write_macos_cookies_to_store(
         ns_cookies.push(ck);
       }
 
-      if ns_cookies.len() != specs_owned.len() {
+      if ns_cookies.is_empty() {
         let _ = sender.send(Err("未能构造有效的 macOS Cookie，请检查粘贴格式".to_string()));
         return;
       }
@@ -2170,10 +2255,15 @@ pub async fn write_macos_cookies_to_store(
         for old in unsafe { existing.as_ref() }.to_vec() {
           let old_name = old.name().to_string();
           let old_dom = old.domain().to_string().to_ascii_lowercase();
+          let old_dom_clean = old_dom.trim_start_matches('.');
           let old_path = old.path().to_string();
-          if replace_conflicts
+          let clear_by_host = clear_hosts_owned
             .iter()
-            .any(|(name, domain, path)| name == &old_name && domain == &old_dom && path == &old_path)
+            .any(|h| crate::providers::host_matches(old_dom_clean, h));
+          if clear_by_host
+            || replace_conflicts
+              .iter()
+              .any(|(name, domain, path)| name == &old_name && domain == &old_dom && path == &old_path)
           {
             unsafe { cookie_store_for_set.deleteCookie_completionHandler(&old, None) };
           }
@@ -2366,6 +2456,107 @@ fn parse_iso8601_utc_secs(raw: &str) -> Option<i64> {
   Some(days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
+fn parse_http_month(mon: &str) -> Option<i64> {
+  match mon.trim().get(..3)?.to_ascii_lowercase().as_str() {
+    "jan" => Some(1),
+    "feb" => Some(2),
+    "mar" => Some(3),
+    "apr" => Some(4),
+    "may" => Some(5),
+    "jun" => Some(6),
+    "jul" => Some(7),
+    "aug" => Some(8),
+    "sep" => Some(9),
+    "oct" => Some(10),
+    "nov" => Some(11),
+    "dec" => Some(12),
+    _ => None,
+  }
+}
+
+fn parse_hms_utc(raw: &str) -> Option<(i64, i64, i64)> {
+  let mut tp = raw.trim().split(':');
+  let hh = tp.next()?.parse::<i64>().ok()?;
+  let mm = tp.next()?.parse::<i64>().ok()?;
+  let ss = tp.next()?.parse::<i64>().ok()?;
+  if tp.next().is_some() || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=60).contains(&ss) {
+    return None;
+  }
+  Some((hh, mm, ss))
+}
+
+fn parse_http_cookie_expires_utc_secs(raw: &str) -> Option<i64> {
+  if let Some(ts) = parse_iso8601_utc_secs(raw) {
+    return Some(ts);
+  }
+  let trimmed = raw.trim();
+  let without_wkday = match trimmed.split_once(',') {
+    Some((_, rest)) => rest.trim(),
+    None => trimmed,
+  };
+  let tokens: Vec<&str> = without_wkday.split_whitespace().collect();
+  // RFC 1123: 01 Jan 1970 00:00:00 GMT
+  if tokens.len() >= 5 {
+    if let (Ok(d), Some(m), Ok(mut y), Some((hh, mm, ss))) = (
+      tokens[0].parse::<i64>(),
+      parse_http_month(tokens[1]),
+      tokens[2].parse::<i64>(),
+      parse_hms_utc(tokens[3]),
+    ) {
+      if (0..=69).contains(&y) {
+        y += 2000;
+      } else if (70..=99).contains(&y) {
+        y += 1900;
+      }
+      if (1..=31).contains(&d) && (1601..=9999).contains(&y) {
+        return Some(days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss);
+      }
+    }
+  }
+  // RFC 850: 01-Jan-70 00:00:00 GMT
+  if tokens.len() >= 3 && tokens[0].contains('-') {
+    let mut dp = tokens[0].split('-');
+    if let (Some(d_s), Some(m_s), Some(y_s)) = (dp.next(), dp.next(), dp.next()) {
+      if dp.next().is_none() {
+        if let (Ok(d), Some(m), Ok(mut y), Some((hh, mm, ss))) = (
+          d_s.parse::<i64>(),
+          parse_http_month(m_s),
+          y_s.parse::<i64>(),
+          parse_hms_utc(tokens[1]),
+        ) {
+          if (0..=69).contains(&y) {
+            y += 2000;
+          } else if (70..=99).contains(&y) {
+            y += 1900;
+          }
+          if (1..=31).contains(&d) && (1601..=9999).contains(&y) {
+            return Some(days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss);
+          }
+        }
+      }
+    }
+  }
+  // ANSI C asctime(): [Sun] Nov  6 08:49:37 1994
+  let asc = if tokens.len() >= 5 && parse_http_month(tokens[0]).is_none() {
+    &tokens[1..]
+  } else {
+    &tokens[..]
+  };
+  if asc.len() >= 4 {
+    if let (Some(m), Ok(d), Some((hh, mm, ss)), Ok(y)) = (
+      parse_http_month(asc[0]),
+      asc[1].parse::<i64>(),
+      parse_hms_utc(asc[2]),
+      asc[3].parse::<i64>(),
+    ) {
+      if (1..=31).contains(&d) && (1601..=9999).contains(&y) {
+        return Some(days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss);
+      }
+    }
+  }
+  None
+}
+
 fn parse_cookie_expiry_secs(val: &serde_json::Value) -> Option<i64> {
   if let Some(raw_exp) = val.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
     return Some(if raw_exp > 1_000_000_000_000.0 {
@@ -2395,6 +2586,7 @@ fn push_validated_imported_cookie(
   seen: &mut std::collections::HashMap<(String, String, String), usize>,
   default_host: &str,
   allowed_hosts: &[String],
+  allow_any_host: bool,
   raw_name: &str,
   raw_value: &str,
   raw_domain: Option<&str>,
@@ -2425,7 +2617,8 @@ fn push_validated_imported_cookie(
     .unwrap_or_else(|| default_clean.clone());
   let check_host = domain.trim_start_matches('.');
   if check_host.is_empty()
-    || (!crate::providers::host_matches(check_host, &default_clean)
+    || (!allow_any_host
+      && !crate::providers::host_matches(check_host, &default_clean)
       && !allowed_hosts
         .iter()
         .any(|allowed| crate::providers::host_matches(check_host, allowed)))
@@ -2515,10 +2708,38 @@ pub fn format_exported_cookies_json(specs: &[ImportedCookieSpec], now_secs: i64)
   serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string())
 }
 
-pub fn parse_imported_cookies(
+fn json_cookie_value_to_string(v: &serde_json::Value) -> Option<String> {
+  if let Some(s) = v.as_str() {
+    Some(s.to_string())
+  } else if let Some(n) = v.as_i64() {
+    Some(n.to_string())
+  } else if let Some(u) = v.as_u64() {
+    Some(u.to_string())
+  } else if let Some(f) = v.as_f64().filter(|x| x.is_finite()) {
+    Some(f.to_string())
+  } else {
+    v.as_bool().map(|b| b.to_string())
+  }
+}
+
+fn resolve_header_base_domain(default_host: &str, allowed_hosts: &[String]) -> String {
+  let default_clean = default_host.trim().trim_start_matches('.').to_ascii_lowercase();
+  if default_clean.is_empty() {
+    return String::new();
+  }
+  allowed_hosts
+    .iter()
+    .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
+    .filter(|h| !h.is_empty() && crate::providers::host_matches(&default_clean, h))
+    .min_by_key(|h| h.len())
+    .unwrap_or(default_clean)
+}
+
+fn parse_imported_cookies_inner(
   raw: &str,
   default_host: &str,
   allowed_hosts: &[String],
+  allow_any_host: bool,
   now_secs: i64,
 ) -> Result<Vec<ImportedCookieSpec>, String> {
   let trimmed = raw.trim();
@@ -2528,14 +2749,19 @@ pub fn parse_imported_cookies(
 
   let mut out = Vec::new();
   let mut seen = std::collections::HashMap::new();
+  let base_domain = resolve_header_base_domain(default_host, allowed_hosts);
 
   if trimmed.starts_with('[') || trimmed.starts_with('{') {
     let val: serde_json::Value = serde_json::from_str(trimmed)
       .map_err(|_| "JSON 格式 Cookie 无法解析，请检查是否复制完整".to_string())?;
-    let arr = if let Some(list) = val.as_array() {
+    let single_slice;
+    let arr: &[serde_json::Value] = if let Some(list) = val.as_array() {
       list.as_slice()
     } else if let Some(list) = val.get("cookies").and_then(|v| v.as_array()) {
       list.as_slice()
+    } else if val.is_object() && val.get("name").is_some() && val.get("value").is_some() {
+      single_slice = [val.clone()];
+      &single_slice
     } else {
       return Err("JSON Cookie 必须是数组或包含 cookies 数组的对象".to_string());
     };
@@ -2546,7 +2772,7 @@ pub fn parse_imported_cookies(
       let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
         continue;
       };
-      let Some(value) = obj.get("value").and_then(|v| v.as_str()) else {
+      let Some(value) = obj.get("value").and_then(json_cookie_value_to_string) else {
         continue;
       };
       let exp_val = obj
@@ -2588,8 +2814,9 @@ pub fn parse_imported_cookies(
         &mut seen,
         default_host,
         allowed_hosts,
+        allow_any_host,
         name,
-        value,
+        &value,
         domain,
         domain_cookie,
         path,
@@ -2650,6 +2877,7 @@ pub fn parse_imported_cookies(
           &mut seen,
           default_host,
           allowed_hosts,
+          allow_any_host,
           name,
           value,
           Some(domain),
@@ -2662,47 +2890,177 @@ pub fn parse_imported_cookies(
         );
       }
     } else {
-      for segment in trimmed.split([';', '\r', '\n']) {
-        let mut s = segment.trim();
-        if s.is_empty() {
-          continue;
+      let has_set_cookie_lines = raw.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("set-cookie:")) {
+          return true;
         }
-        if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("cookie:")) {
-          s = s[7..].trim();
-        }
-        let Some((raw_name, raw_val)) = s.split_once('=') else {
-          continue;
+        let mut segs = trimmed.split(';');
+        let Some(first) = segs.next() else {
+          return false;
         };
-        let name_low = raw_name.trim().to_ascii_lowercase();
-        if matches!(
-          name_low.as_str(),
-          "path"
-            | "domain"
-            | "expires"
-            | "max-age"
-            | "samesite"
-            | "priority"
-            | "partitioned"
-            | "version"
-            | "comment"
-        ) {
-          continue;
+        if !first.contains('=') {
+          return false;
         }
-        push_validated_imported_cookie(
-          &mut out,
-          &mut seen,
-          default_host,
-          allowed_hosts,
-          raw_name,
-          raw_val.trim(),
-          None,
-          Some(false),
-          Some("/"),
-          true,
-          false,
-          Some("lax".to_string()),
-          Some(30 * 86_400),
-        );
+        segs.any(|seg| {
+          let attr = seg.trim().to_ascii_lowercase();
+          attr.starts_with("path=")
+            || attr.starts_with("domain=")
+            || attr.starts_with("expires=")
+            || attr.starts_with("max-age=")
+            || attr.starts_with("samesite=")
+            || attr == "httponly"
+            || attr == "secure"
+        })
+      });
+
+      if has_set_cookie_lines {
+        for raw_line in raw.lines() {
+          let mut line = raw_line.trim();
+          if line.is_empty() {
+            continue;
+          }
+          if line.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("set-cookie:")) {
+            line = line[11..].trim();
+          }
+          let mut segs = line.split(';');
+          let Some(first) = segs.next().map(str::trim) else {
+            continue;
+          };
+          let Some((raw_name, raw_val)) = first.split_once('=') else {
+            continue;
+          };
+          let mut domain: Option<String> = None;
+          let mut path: Option<String> = None;
+          let mut secure = false;
+          let mut http_only = false;
+          let mut same_site: Option<String> = None;
+          let mut max_age_secs: Option<i64> = None;
+          let mut expired = false;
+          for attr in segs {
+            let a = attr.trim();
+            if a.is_empty() {
+              continue;
+            }
+            if let Some((k, v)) = a.split_once('=') {
+              let k_low = k.trim().to_ascii_lowercase();
+              let v_clean = v.trim();
+              match k_low.as_str() {
+                "domain" => {
+                  if !v_clean.is_empty() {
+                    domain = Some(v_clean.to_string());
+                  }
+                }
+                "path" => {
+                  if !v_clean.is_empty() {
+                    path = Some(v_clean.to_string());
+                  }
+                }
+                "samesite" => {
+                  same_site = normalize_same_site(Some(v_clean));
+                }
+                "max-age" => {
+                  if let Ok(sec) = v_clean.parse::<i64>() {
+                    if sec <= 0 {
+                      expired = true;
+                    } else {
+                      max_age_secs = Some(sec.clamp(60, 365 * 86_400));
+                    }
+                  }
+                }
+                "expires" => {
+                  if max_age_secs.is_none() {
+                    if let Some(exp) = parse_http_cookie_expires_utc_secs(v_clean) {
+                      if exp <= now_secs {
+                        expired = true;
+                      } else {
+                        max_age_secs = Some((exp - now_secs).clamp(60, 365 * 86_400));
+                      }
+                    }
+                  }
+                }
+                _ => {}
+              }
+            } else if a.eq_ignore_ascii_case("secure") {
+              secure = true;
+            } else if a.eq_ignore_ascii_case("httponly") {
+              http_only = true;
+            }
+          }
+          if expired {
+            continue;
+          }
+          let is_host_prefix = raw_name.trim().starts_with("__Host-");
+          let dom_opt = if is_host_prefix { None } else { domain.as_deref() };
+          let dom_cookie = Some(dom_opt.is_some());
+          let _ = &base_domain;
+          push_validated_imported_cookie(
+            &mut out,
+            &mut seen,
+            default_host,
+            allowed_hosts,
+            allow_any_host,
+            raw_name,
+            raw_val.trim(),
+            dom_opt,
+            dom_cookie,
+            path.as_deref().or(Some("/")),
+            secure || is_host_prefix || raw_name.trim().starts_with("__Secure-"),
+            http_only,
+            same_site,
+            max_age_secs.or(Some(30 * 86_400)),
+          );
+        }
+      } else {
+        for segment in trimmed.split([';', '\r', '\n']) {
+          let mut s = segment.trim();
+          if s.is_empty() {
+            continue;
+          }
+          if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("cookie:")) {
+            s = s[7..].trim();
+          }
+          let Some((raw_name, raw_val)) = s.split_once('=') else {
+            continue;
+          };
+          let name_low = raw_name.trim().to_ascii_lowercase();
+          if matches!(
+            name_low.as_str(),
+            "path"
+              | "domain"
+              | "expires"
+              | "max-age"
+              | "samesite"
+              | "priority"
+              | "partitioned"
+              | "version"
+              | "comment"
+          ) {
+            continue;
+          }
+          let is_host_prefix = raw_name.trim().starts_with("__Host-");
+          let (dom_opt, dom_cookie) = if is_host_prefix || base_domain.is_empty() {
+            (None, Some(false))
+          } else {
+            (Some(base_domain.as_str()), Some(true))
+          };
+          push_validated_imported_cookie(
+            &mut out,
+            &mut seen,
+            default_host,
+            allowed_hosts,
+            allow_any_host,
+            raw_name,
+            raw_val.trim(),
+            dom_opt,
+            dom_cookie,
+            Some("/"),
+            true,
+            false,
+            Some("lax".to_string()),
+            Some(30 * 86_400),
+          );
+        }
       }
     }
   }
@@ -2711,6 +3069,25 @@ pub fn parse_imported_cookies(
     return Err("未解析到适用于当前服务的有效 Cookie，请检查粘贴格式或域名".to_string());
   }
   Ok(out)
+}
+
+pub fn parse_imported_cookies(
+  raw: &str,
+  default_host: &str,
+  allowed_hosts: &[String],
+  now_secs: i64,
+) -> Result<Vec<ImportedCookieSpec>, String> {
+  parse_imported_cookies_inner(raw, default_host, allowed_hosts, false, now_secs)
+}
+
+#[cfg(desktop)]
+#[cfg_attr(not(has_local_extensions), allow(dead_code))]
+pub fn parse_imported_cookies_unrestricted(
+  raw: &str,
+  default_host: &str,
+  now_secs: i64,
+) -> Result<Vec<ImportedCookieSpec>, String> {
+  parse_imported_cookies_inner(raw, default_host, &[], true, now_secs)
 }
 
 fn is_valid_identity_email_str(s: &str) -> bool {
@@ -2984,6 +3361,7 @@ pub fn imported_cookie_to_tauri(
 pub async fn write_windows_cookie_specs(
   webview: &tauri::Webview,
   specs: &[ImportedCookieSpec],
+  clear_hosts: &[String],
 ) -> Result<(), String> {
   use std::collections::HashSet;
   use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -3008,6 +3386,11 @@ pub async fn write_windows_cookie_specs(
       });
       (!has_opposite).then(|| (spec.name.clone(), opposite, spec.path.clone()))
     })
+    .collect();
+  let clear_hosts_owned: Vec<String> = clear_hosts
+    .iter()
+    .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
+    .filter(|h| !h.is_empty())
     .collect();
 
   let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -3053,7 +3436,7 @@ pub async fn write_windows_cookie_specs(
           Ok(())
         };
 
-        if replace_conflicts.is_empty() {
+        if replace_conflicts.is_empty() && clear_hosts_owned.is_empty() {
           apply_all(&manager, pending_specs)?;
           let _ = sender.send(Ok(()));
           return Ok::<(), windows::core::Error>(());
@@ -3076,9 +3459,13 @@ pub async fn write_windows_cookie_specs(
                   let name = take_pwstr(raw);
                   old.Domain(&mut raw)?;
                   let domain = take_pwstr(raw).to_ascii_lowercase();
+                  let dom_clean = domain.trim_start_matches('.');
                   old.Path(&mut raw)?;
                   let path = take_pwstr(raw);
-                  if replace_conflicts.contains(&(name, domain, path)) {
+                  let clear_by_host = clear_hosts_owned
+                    .iter()
+                    .any(|h| crate::providers::host_matches(dom_clean, h));
+                  if clear_by_host || replace_conflicts.contains(&(name, domain, path)) {
                     let _ = mgr_cb.DeleteCookie(&old);
                   }
                 }
@@ -4042,6 +4429,80 @@ pub fn lock_windows_manager_webview_zoom(webview: &tauri::Webview, initial_zoom:
       }
     }
   });
+}
+
+#[cfg(windows)]
+pub fn resume_windows_webview(webview: &tauri::Webview) {
+  let _ = webview.with_webview(|pwv| unsafe {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use windows::core::{Interface, BOOL};
+
+    if let Ok(core) = pwv.controller().CoreWebView2() {
+      if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+        let mut suspended = BOOL::default();
+        if core3.IsSuspended(&mut suspended).is_ok() && suspended.as_bool() {
+          let _ = core3.Resume();
+        }
+      }
+    }
+  });
+}
+
+#[cfg(windows)]
+pub async fn try_suspend_windows_webview(webview: &tauri::Webview) -> bool {
+  let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+  let tx_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+  let tx_outer = std::sync::Arc::clone(&tx_slot);
+  let scheduled = webview.with_webview(move |pwv| unsafe {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows::core::{Interface, BOOL};
+
+    let controller = pwv.controller();
+    let mut visible = BOOL::default();
+    if controller.IsVisible(&mut visible).is_ok() && visible.as_bool() {
+      if let Some(sender) = tx_outer.lock().unwrap().take() {
+        let _ = sender.send(false);
+      }
+      return;
+    }
+    let core3 = match controller.CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_3>()) {
+      Ok(c) => c,
+      Err(_) => {
+        if let Some(sender) = tx_outer.lock().unwrap().take() {
+          let _ = sender.send(false);
+        }
+        return;
+      }
+    };
+    let mut suspended = BOOL::default();
+    if core3.IsSuspended(&mut suspended).is_ok() && suspended.as_bool() {
+      if let Some(sender) = tx_outer.lock().unwrap().take() {
+        let _ = sender.send(true);
+      }
+      return;
+    }
+    let tx_cb = std::sync::Arc::clone(&tx_outer);
+    let handler = TrySuspendCompletedHandler::create(Box::new(move |err_code, is_ok| {
+      if let Some(sender) = tx_cb.lock().unwrap().take() {
+        let _ = sender.send(err_code.is_ok() && is_ok);
+      }
+      Ok(())
+    }));
+    if core3.TrySuspend(&handler).is_err() {
+      if let Some(sender) = tx_outer.lock().unwrap().take() {
+        let _ = sender.send(false);
+      }
+    }
+  });
+  if scheduled.is_err() {
+    return false;
+  }
+  tokio::time::timeout(std::time::Duration::from_millis(1500), rx)
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or(false)
 }
 
 #[cfg(desktop)]
@@ -5051,5 +5512,25 @@ mod tests {
     for bad_code in [403, 407, 429, 451, 500, 502, 503, 504] {
       assert!(classify_proxy_probe_status(bad_code).is_err(), "expected {bad_code} err");
     }
+  }
+
+  #[test]
+  fn set_cookie_rfc1123_expires_and_domain_scope_match_rfc6265() {
+    let allowed = vec!["example.com".to_string()];
+    let now = 1_700_000_000i64; // 2023-11-14T22:13:20Z
+    let raw = "\
+Set-Cookie: dead=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/\n\
+Set-Cookie: dom=1; Domain=example.com; Expires=Tue, 14 Nov 2023 23:13:20 GMT; Path=/\n\
+Set-Cookie: hostonly=2; Expires=Wed, 15-Nov-23 00:13:20 GMT; Path=/";
+    let parsed = parse_imported_cookies(raw, "sub.example.com", &allowed, now).unwrap();
+    assert_eq!(parsed.len(), 2);
+
+    assert_eq!(parsed[0].name, "dom");
+    assert_eq!(parsed[0].domain, ".example.com");
+    assert_eq!(parsed[0].max_age_secs, Some(3600));
+
+    assert_eq!(parsed[1].name, "hostonly");
+    assert_eq!(parsed[1].domain, "sub.example.com");
+    assert_eq!(parsed[1].max_age_secs, Some(7200));
   }
 }

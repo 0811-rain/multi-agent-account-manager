@@ -175,6 +175,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
       allowed_hosts: vec![
         "muse.ai".to_string(),
         "metaaivm.com".to_string(),
+        "hatch.ai".to_string(),
         "meta.com".to_string(),
         "meta.ai".to_string(),
         "metaaiusercontent.com".to_string(),

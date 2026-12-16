@@ -272,7 +272,10 @@ async fn backend_api_json(
       if is_transport {
         crate::protocol_client::evict_protocol_http_client(proxy_url);
       }
-      if is_transport && !is_message_send {
+      let safe_retry = !is_message_send
+        || first_err.is_connect()
+        || body.as_ref().and_then(|b| b.get("idempotency_token")).is_some();
+      if is_transport && safe_retry {
         if let Ok(fresh_cli) =
           crate::protocol_client::build_fresh_protocol_http_client(proxy_url, 30)
         {
@@ -880,7 +883,8 @@ fn parse_dot_item_created_at_ms(item: &Value) -> u64 {
 fn is_dot_room_user(item: &Value, dot_member_user_ids: &HashSet<String>) -> bool {
   match item.get("role").and_then(Value::as_str).unwrap_or("") {
     "user" => true,
-    "" => non_empty_str(item.get("sender_aeon_id")).is_none()
+    "" => !dot_member_user_ids.is_empty()
+      && non_empty_str(item.get("sender_aeon_id")).is_none()
       && !item.get("raw_messages").is_some_and(Value::is_array)
       && item.get("account_user_id").and_then(Value::as_str)
         .is_some_and(|user_id| !dot_member_user_ids.contains(user_id)),
@@ -932,7 +936,7 @@ fn extract_room_dot_reply_inner(
       .iter()
       .any(|item| non_empty_str(item.get("id")).as_deref() == Some(sid))
   });
-  if confirmed_after_query == Some(false) && !contains_sent {
+  if confirmed_after_query == Some(false) && !contains_sent && baseline_msg_ids.is_empty() {
     return RoomReplySnapshot::default();
   }
   let mut after_sent = !contains_sent;
@@ -1017,7 +1021,12 @@ fn extract_room_dot_reply_inner(
       continue;
     }
 
-    if role == "assistant" || is_dot_member || has_aeon_sender {
+    let has_generation = item.get("generation").is_some();
+    if role == "assistant"
+      || is_dot_member
+      || has_aeon_sender
+      || (role.is_empty() && has_generation && req_id.as_deref() != Some(sent_req_id))
+    {
       if gen_in_progress {
         in_progress = true;
       }
@@ -1073,7 +1082,10 @@ async fn send_and_receive_via_messaging_room(
       return ProtocolOutcome::FallbackWebView(error);
     }
   }
-  let send_val = match backend_api_json(
+  let mut sent_msg_id: Option<String> = None;
+  let mut total_limit = Duration::from_secs(180);
+  let mut send_fallback_err: Option<String> = None;
+  match backend_api_json(
     client,
     proxy_url,
     session,
@@ -1088,26 +1100,36 @@ async fn send_and_receive_via_messaging_room(
   )
   .await
   {
-    ProtocolOutcome::Ok(v) => v,
-    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
-    ProtocolOutcome::FallbackWebView(_) if group_checkpoint.is_some() => {
-      return ProtocolOutcome::Ok(DotSendResult {
-        reply: ProtocolReply { text: String::new(), media: Vec::new(), thread_url: Some(canonical_url) },
-        followup_meta: Some(receipt),
-        complete: false,
-      });
+    ProtocolOutcome::Ok(v) => {
+      sent_msg_id = non_empty_str(v.get("id"))
+        .or_else(|| non_empty_str(v.pointer("/message/id")))
+        .or_else(|| non_empty_str(v.pointer("/item/id")))
+        .or_else(|| non_empty_str(v.pointer("/data/id")));
+      receipt.sent_msg_id = sent_msg_id.clone();
+      if let Some(checkpoint) = group_checkpoint {
+        let _ = checkpoint(Some(receipt.clone())).await;
+      }
     }
-    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(err) => {
+      let low = err.to_ascii_lowercase();
+      let definite_unsubmitted = err.contains("HTTP 4")
+        || err.contains("HTTP 5")
+        || err.contains("风控")
+        || err.contains("代理")
+        || low.contains("connect")
+        || low.contains("dns")
+        || low.contains("tls")
+        || low.contains("timeout");
+      if definite_unsubmitted || group_checkpoint.is_none() {
+        return ProtocolOutcome::FallbackWebView(err);
+      }
+      send_fallback_err = Some(err);
+      total_limit = Duration::from_secs(15);
+    }
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
-  };
-
-  let sent_msg_id = non_empty_str(send_val.get("id"));
-  receipt.sent_msg_id = sent_msg_id.clone();
-  if let Some(checkpoint) = group_checkpoint {
-    let _ = checkpoint(Some(receipt.clone())).await;
   }
   let started = Instant::now();
-  let total_limit = Duration::from_secs(180);
   let mut last_pushed = String::new();
   let mut last_remote_ids: Vec<String> = Vec::new();
   let mut settled_polls: u8 = 0;
@@ -1154,7 +1176,6 @@ async fn send_and_receive_via_messaging_room(
         .and_then(|a| a.as_array())
         .cloned()
         .unwrap_or_default(),
-      Ok(ProtocolOutcome::NeedsAuth(_)) if group_checkpoint.is_some() => break,
       Ok(ProtocolOutcome::NeedsAuth(m)) => return ProtocolOutcome::NeedsAuth(m),
       Ok(ProtocolOutcome::FallbackWebView(_)) => continue,
       Ok(ProtocolOutcome::NeedsApproval { .. }) => unreachable!(),
@@ -1217,7 +1238,16 @@ async fn send_and_receive_via_messaging_room(
     }
   }
 
-  if !last_pushed.trim().is_empty() || group_checkpoint.is_some() {
+  if !last_pushed.trim().is_empty() {
+    let complete = !await_dispatch || crate::group_orchestrator::has_complete_dispatch(&last_pushed);
+    return ProtocolOutcome::Ok(build_result(last_pushed, last_remote_ids, complete));
+  }
+  if group_checkpoint.is_some() {
+    if sent_msg_id.is_none() {
+      if let Some(err) = send_fallback_err {
+        return ProtocolOutcome::FallbackWebView(err);
+      }
+    }
     return ProtocolOutcome::Ok(build_result(last_pushed, last_remote_ids, false));
   }
 
@@ -1238,6 +1268,15 @@ fn extract_confirmed_room_reply(
       .and_then(|item| non_empty_str(item.get("id")))
   });
   let Some(sent) = sent else {
+    if !meta.baseline_msg_ids.is_empty() {
+      return extract_room_dot_reply(
+        items,
+        None,
+        &meta.sent_req_id,
+        &meta.dot_member_user_ids,
+        &meta.baseline_msg_ids,
+      );
+    }
     return RoomReplySnapshot::default();
   };
   extract_room_dot_reply_inner(
@@ -2821,9 +2860,6 @@ async fn send_and_stream_via_asb(
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
-  if group_checkpoint.is_some() && target_turn_id.is_none() {
-    return ProtocolOutcome::FallbackWebView("未能确认 Dot 原请求的会话轮次".to_string());
-  }
 
   let mut buf = String::new();
   let mut completed_items: Vec<String> = Vec::new();
@@ -2842,8 +2878,7 @@ async fn send_and_stream_via_asb(
     complete,
   };
   let belongs_to_turn = |turn_id: Option<&str>| {
-    turn_id == target_turn_id.as_deref()
-      || (group_checkpoint.is_none() && (target_turn_id.is_none() || turn_id.is_none()))
+    target_turn_id.is_none() || turn_id.is_none() || turn_id == target_turn_id.as_deref()
   };
 
   loop {
@@ -2919,7 +2954,7 @@ async fn send_and_stream_via_asb(
   }
 
   let mut accumulated = assemble_asb_turn_text(&completed_items, &current_delta);
-  if accumulated.trim().is_empty() && group_checkpoint.is_none() {
+  if accumulated.trim().is_empty() {
     if let ProtocolOutcome::Ok(read_val) = asb_unary_rpc(
       &client,
       session,
@@ -2949,7 +2984,7 @@ async fn send_and_stream_via_asb(
     return ProtocolOutcome::FallbackWebView("Dot 暂未返回有效回复，建议稍后重试".to_string());
   }
 
-  ProtocolOutcome::Ok(ok_result(accumulated, false))
+  ProtocolOutcome::Ok(ok_result(accumulated, true))
 }
 
 async fn send_and_stream_with_session(
@@ -3005,9 +3040,6 @@ async fn send_and_stream_with_session(
           ProtocolOutcome::Ok(res) => return ProtocolOutcome::Ok(res),
           ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
           ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
-          ProtocolOutcome::FallbackWebView(error) if group_checkpoint.is_some() => {
-            return ProtocolOutcome::FallbackWebView(error);
-          }
           ProtocolOutcome::FallbackWebView(err) => {
             if let Some(ref root_tid) = selected.active_root_thread_id {
               return send_and_stream_via_asb(
@@ -3017,7 +3049,7 @@ async fn send_and_stream_with_session(
                 &canonical_url,
                 prompt,
                 progress_tx,
-                None,
+                group_checkpoint,
               )
               .await;
             }
@@ -3713,5 +3745,54 @@ mod tests {
     assert_eq!(aeon_detail.plan_used_percent, Some(42));
     assert_eq!(aeon_detail.extra_label.as_deref(), Some("Credits"));
     assert_eq!(aeon_detail.extra_value.as_deref(), Some("18.50"));
+  }
+
+  #[test]
+  fn confirmed_room_reply_handles_empty_dot_uids_missing_sent_id_and_baseline_fallback() {
+    // 1. dot_member_user_ids 为空时，无 role 的 Dot 消息不被误判为用户消息
+    let empty_uids: HashSet<String> = HashSet::new();
+    let dot_reply_no_role = serde_json::json!({
+      "id": "msg_dot_1",
+      "account_user_id": "au_dot",
+      "generation": { "status": "completed" },
+      "content": { "text": "Dot 已完成检查" }
+    });
+    assert!(!is_dot_room_user(&dot_reply_no_role, &empty_uids));
+
+    let items_no_role = vec![
+      serde_json::json!({
+        "id": "msg_old",
+        "role": "assistant",
+        "content": { "text": "历史旧回复" }
+      }),
+      dot_reply_no_role,
+    ];
+    let baseline = HashSet::from(["msg_old".to_string()]);
+
+    // 2. sent_msg_id 为 None 且无 request_id 回显时，借助 baseline_msg_ids 提取本轮新回复
+    let meta_no_sent = DotFollowupMeta {
+      room_id: "room_1".into(),
+      sent_msg_id: None,
+      sent_req_id: "req_1".into(),
+      dot_member_user_ids: empty_uids.clone(),
+      baseline_msg_ids: baseline.clone(),
+      initial_remote_ids: Vec::new(),
+    };
+    let snap = extract_confirmed_room_reply(&items_no_role, &meta_no_sent, true);
+    assert_eq!(snap.text, "Dot 已完成检查");
+    assert_eq!(snap.messages.len(), 1);
+    assert_eq!(snap.messages[0].id, "msg_dot_1");
+
+    // 3. after_query == false 且列表未包含 sent_msg_id 时，借助 baseline_msg_ids 正常提取
+    let meta_with_sent = DotFollowupMeta {
+      room_id: "room_1".into(),
+      sent_msg_id: Some("msg_sent_not_in_page".into()),
+      sent_req_id: "req_1".into(),
+      dot_member_user_ids: empty_uids,
+      baseline_msg_ids: baseline,
+      initial_remote_ids: Vec::new(),
+    };
+    let snap_fallback = extract_confirmed_room_reply(&items_no_role, &meta_with_sent, false);
+    assert_eq!(snap_fallback.text, "Dot 已完成检查");
   }
 }

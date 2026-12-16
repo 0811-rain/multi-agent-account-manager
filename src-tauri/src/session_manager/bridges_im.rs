@@ -173,6 +173,7 @@ impl SessionManager {
     let outcome = tokio::select! {
       _ = &mut cancel_rx => return Err("__CANCELLED__".to_string()),
       out = async {
+        let _muse_turn = self.lock_muse_turn(&key).await;
         let initial = if key.provider_id.is_hark() {
           crate::protocol_hark::send_and_poll_reply(
             proxy_url.as_ref(),
@@ -609,7 +610,7 @@ impl SessionManager {
       (grp.name.clone(), grp.max_relay_hops)
     };
     let snap = self
-      .update_group_workflow(group_id.to_string(), mode, hops, None, None)
+      .update_group_workflow(group_id.to_string(), mode, hops, None, None, None, None)
       .await?;
     self.emit_snapshot(app, &snap);
     let label = match mode {
@@ -676,6 +677,8 @@ impl SessionManager {
         hops,
         Some(picked.1),
         None,
+        None,
+        None,
       )
       .await?;
     self.emit_snapshot(app, &snap);
@@ -702,6 +705,8 @@ impl SessionManager {
         target_members,
         None,
         Some(sender_label.to_string()),
+        None,
+        None,
         None,
         None,
       )

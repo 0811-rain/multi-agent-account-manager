@@ -1,6 +1,126 @@
 use super::*;
 
 impl SessionManager {
+  #[cfg(desktop)]
+  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  pub async fn set_extra_desktop_webviews(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    specs: Vec<DesktopWebviewRectSpec>,
+    hidden: bool,
+  ) -> Result<(), String> {
+    let mut parsed_entries: Vec<(AccountKey, f64, f64, f64, f64)> = Vec::new();
+    let mut seen_keys: HashSet<AccountKey> = HashSet::new();
+    for spec in specs {
+      let Some(provider_id) = ProviderId::parse(&spec.provider_id) else {
+        continue;
+      };
+      if provider_id.is_external() {
+        continue;
+      }
+      let Some(uuid) = normalize_uuid(&spec.uuid) else {
+        continue;
+      };
+      let key = AccountKey { provider_id, uuid };
+      if seen_keys.insert(key.clone()) {
+        parsed_entries.push((key, spec.x, spec.y, spec.width, spec.height));
+      }
+    }
+
+    let missing_accounts: Vec<AccountRecord> = {
+      let mut locked = self.inner.lock().await;
+      let next_extra: Vec<(AccountKey, f64, f64, f64, f64)> = parsed_entries
+        .iter()
+        .filter(|(k, ..)| {
+          locked
+            .store
+            .accounts
+            .iter()
+            .any(|a| a.provider_id == k.provider_id && a.uuid == k.uuid && !Self::uses_native_direct_stage(a))
+        })
+        .cloned()
+        .collect();
+      locked.desktop_extra_webviews = next_extra.clone();
+      locked.desktop_extra_blocked = hidden;
+      self.sync_visible_extra_view_ids(&locked);
+      if hidden || next_extra.is_empty() {
+        Self::apply_desktop_layout_locked(app, &locked);
+        return Ok(());
+      }
+      let missing = next_extra
+        .iter()
+        .filter(|(k, ..)| !locked.warm_pool.contains_key(k))
+        .filter_map(|(k, ..)| {
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == k.provider_id && a.uuid == k.uuid)
+            .cloned()
+        })
+        .collect::<Vec<_>>();
+      Self::apply_desktop_layout_locked(app, &locked);
+      missing
+    };
+
+    let min_cap = parsed_entries.len().saturating_add(1).max(2);
+    let mut prewarm_errs: Vec<String> = Vec::new();
+    for acc in missing_accounts {
+      if let Err(err) = self
+        .prewarm_desktop_account_internal(app, acc.clone(), true, Some(min_cap), true)
+        .await
+      {
+        prewarm_errs.push(format!("{}: {err}", acc.alias));
+      }
+    }
+
+    let mut locked = self.inner.lock().await;
+    let now = now_ms();
+    let extra_keys: Vec<AccountKey> = locked
+      .desktop_extra_webviews
+      .iter()
+      .map(|(k, ..)| k.clone())
+      .collect();
+    for k in &extra_keys {
+      if let Some(entry) = locked.warm_pool.get_mut(k) {
+        entry.last_used_ms = now;
+      }
+    }
+    self.sync_visible_extra_view_ids(&locked);
+    Self::apply_desktop_layout_locked(app, &locked);
+    if !prewarm_errs.is_empty() {
+      return Err(prewarm_errs.join("；"));
+    }
+    Ok(())
+  }
+
+  #[cfg(desktop)]
+  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  pub async fn reload_desktop_webview(
+    &self,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<(), String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey { provider_id, uuid };
+    let label_opt = {
+      let locked = self.inner.lock().await;
+      let auto_approve = locked.store.settings.auto_approve;
+      locked.warm_pool.get(&key).map(|e| {
+        Self::resume_warm_entry_if_needed(app, e, auto_approve);
+        e.webview_label.clone()
+      })
+    };
+    if let Some(label) = label_opt {
+      if let Some(wv) = app.get_webview(&label) {
+        let _ = wv.eval("window.location.reload();");
+      }
+    }
+    Ok(())
+  }
+
   pub async fn set_modal_active(
     &self,
     app: &AppHandle,
@@ -124,7 +244,7 @@ impl SessionManager {
     });
     let clamped_right = right_inset.and_then(|v| {
       if v.is_finite() {
-        Some(v.clamp(0.0, 200.0))
+        Some(v.clamp(0.0, 2400.0))
       } else {
         None
       }
@@ -411,11 +531,20 @@ impl SessionManager {
           locked.prewarm_failed.clear();
         }
         let active_key = locked.active_slot.as_ref().map(|s| s.account_key.clone());
+        let auto_approve = locked.store.settings.auto_approve;
         locked
           .warm_pool
           .iter()
-          .filter(|(k, _)| force || !isolate_same_proxy || active_key.as_ref() == Some(*k))
-          .map(|(k, v)| (k.clone(), v.webview_label.clone(), v.view_instance_id))
+          .filter(|(k, entry)| {
+            (force || !entry.suspended.load(Ordering::SeqCst))
+              && (force || !isolate_same_proxy || active_key.as_ref() == Some(*k))
+          })
+          .map(|(k, v)| {
+            if force {
+              Self::resume_warm_entry_if_needed(app, v, auto_approve);
+            }
+            (k.clone(), v.webview_label.clone(), v.view_instance_id)
+          })
           .collect::<Vec<_>>()
       };
 
@@ -704,13 +833,23 @@ impl SessionManager {
           return Err("存在 UUID 归属冲突，已停留在管理页".to_string());
         }
         if key.provider_id.is_external() {
-          let ext = locked
+          let ext_opt = locked
             .store
             .external_agents
             .iter()
             .find(|e| e.account_key() == key)
-            .cloned()
-            .ok_or_else(|| "未找到对应的 API / CLI 成员配置".to_string())?;
+            .cloned();
+          let is_virtual_brain = ext_opt.is_none()
+            && crate::storage::is_local_brain_channel_key(&key)
+            && !Self::resolve_local_brain_targets(&locked.store).is_empty();
+          let display_title = if let Some(ref ext) = ext_opt {
+            let tag = if key.provider_id.is_api() { "API" } else { "CLI" };
+            format!("{tag} · {}", ext.name)
+          } else if is_virtual_brain {
+            "内置大脑".to_string()
+          } else {
+            return Err("未找到对应的 API / CLI 成员配置".to_string());
+          };
           locked.active_group_id = None;
           locked.cue_browser_waiting_uuid = None;
           locked.hark_browser_waiting_uuid = None;
@@ -725,8 +864,7 @@ impl SessionManager {
           });
           self.active_view_id.store(vid, Ordering::SeqCst);
           if let Some(main_win) = app.get_window("main") {
-            let tag = if key.provider_id.is_api() { "API" } else { "CLI" };
-            let _ = main_win.set_title(&format!("{tag} · {}", ext.name));
+            let _ = main_win.set_title(&display_title);
           }
           Self::apply_desktop_layout_locked(app, &locked);
           return Ok(Self::snapshot_from_locked(&locked));
@@ -997,12 +1135,15 @@ impl SessionManager {
           return Err("存在 UUID 归属冲突，已停留在管理页".to_string());
         }
         if key.provider_id.is_external() {
-          if !locked
+          let has_ext = locked
             .store
             .external_agents
             .iter()
-            .any(|e| e.account_key() == key)
-          {
+            .any(|e| e.account_key() == key);
+          let is_virtual_brain = !has_ext
+            && crate::storage::is_local_brain_channel_key(&key)
+            && !Self::resolve_local_brain_targets(&locked.store).is_empty();
+          if !has_ext && !is_virtual_brain {
             return Err("未找到对应的 API / CLI 成员配置".to_string());
           }
           locked.active_group_id = None;
@@ -1378,6 +1519,7 @@ impl SessionManager {
     allow_blank: Arc<AtomicBool>,
     alive_flag: Arc<AtomicBool>,
     load_gen: Arc<AtomicU64>,
+    desktop_bridge_js: &str,
   ) -> tauri::webview::WebviewBuilder<tauri::Wry> {
     let alive_nav = Arc::clone(&alive_flag);
     let mgr_for_nav = Arc::clone(self);
@@ -1385,9 +1527,11 @@ impl SessionManager {
     let allow_blank_nav = Arc::clone(&allow_blank);
     let spec_for_nav = provider_spec.clone();
     let key_for_nav = key.clone();
+    let wv_label_for_nav = webview_label.to_string();
 
     let alive_popup = Arc::clone(&alive_flag);
     let active_vid_popup = Arc::clone(&self.active_view_id);
+    let visible_extra_popup = Arc::clone(&self.visible_extra_view_ids);
     let mgr_for_popup = Arc::clone(self);
     let app_for_popup = app.clone();
     let spec_for_popup = provider_spec.clone();
@@ -1475,6 +1619,7 @@ impl SessionManager {
     .initialization_script(BACKGROUND_RAF_INIT_JS)
     .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
     .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
+    .initialization_script(desktop_bridge_js.to_string())
     .initialization_script(external_links_script);
 
     if key_for_load.provider_id.is_hark() {
@@ -1516,6 +1661,38 @@ impl SessionManager {
       if !alive_nav.load(Ordering::SeqCst) {
         return false;
       }
+      if url.scheme() == "diehao-desktop" {
+        use base64::Engine as _;
+        let mut req_id = String::new();
+        let mut approved = false;
+        let mut payload_b64 = String::new();
+        for (k, v) in url.query_pairs() {
+          match k.as_ref() {
+            "id" => req_id = v.into_owned(),
+            "approved" => approved = v.as_ref() == "1" || v.as_ref() == "true",
+            "payload" => payload_b64 = v.into_owned(),
+            _ => {}
+          }
+        }
+        if !req_id.is_empty() && !payload_b64.is_empty() {
+          if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64.trim_end_matches('=').as_bytes())
+          {
+            if let Ok(raw_json) = String::from_utf8(bytes) {
+              let mgr_cb = Arc::clone(&mgr_for_nav);
+              let app_cb = app_for_nav.clone();
+              let key_cb = key_for_nav.clone();
+              let wv_cb = wv_label_for_nav.clone();
+              tauri::async_runtime::spawn(async move {
+                mgr_cb
+                  .handle_desktop_webview_action(&app_cb, key_cb, wv_cb, req_id, raw_json, approved)
+                  .await;
+              });
+            }
+          }
+        }
+        return false;
+      }
       if key_for_nav.provider_id.is_cue() && matches!(url.scheme(), "cuedev" | "cue") {
         let mgr_cb = Arc::clone(&mgr_for_nav);
         let app_cb = app_for_nav.clone();
@@ -1554,7 +1731,7 @@ impl SessionManager {
     })
     .on_new_window(move |url, features| {
       if !alive_popup.load(Ordering::SeqCst)
-        || active_vid_popup.load(Ordering::SeqCst) != view_instance_id
+        || !Self::is_view_visible_for_popup(&active_vid_popup, &visible_extra_popup, view_instance_id)
       {
         return tauri::webview::NewWindowResponse::Deny;
       }
@@ -1607,13 +1784,17 @@ impl SessionManager {
       let popup_label_for_close = popup_label.clone();
       let popup_label_for_slot = popup_label.clone();
       let popup_label_for_dl = popup_label.clone();
+      let popup_label_for_load = popup_label.clone();
       let popup_downloaded = Arc::new(AtomicBool::new(false));
       let popup_downloaded_dl = Arc::clone(&popup_downloaded);
 
       let alive_popup_nav = Arc::clone(&alive_popup);
       let active_vid_popup_nav = Arc::clone(&active_vid_popup);
+      let visible_extra_popup_nav = Arc::clone(&visible_extra_popup);
       let app_popup_nav = app_for_popup.clone();
+      let app_popup_load = app_for_popup.clone();
       let mgr_popup_nav = Arc::clone(&mgr_for_popup);
+      let mgr_popup_load = Arc::clone(&mgr_for_popup);
       let spec_popup_nav = spec_for_popup.clone();
       let key_popup_nav = key_for_popup.clone();
 
@@ -1624,6 +1805,14 @@ impl SessionManager {
       let popup_pending_dl = Arc::clone(&pending_for_popup_dl);
       let popup_tz_js = popup_timezone_js.clone();
 
+      let popup_auto_approve_js = format!(
+        "window.__maamAutoApprove = {};",
+        if mgr_for_popup.auto_approve.load(Ordering::SeqCst) {
+          "true"
+        } else {
+          "false"
+        }
+      );
       let popup_builder = tauri::WebviewWindowBuilder::new(
         &app_for_popup,
         &popup_label,
@@ -1631,6 +1820,7 @@ impl SessionManager {
       )
       .disable_drag_drop_handler()
       .window_features(features)
+      .initialization_script(&popup_auto_approve_js)
       .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
         "__MAAM_AUTO_APPROVE_WATCHER__",
         WEBVIEW_AUTO_APPROVE_WATCHER_JS,
@@ -1640,6 +1830,10 @@ impl SessionManager {
       } else {
         popup_builder
       };
+      #[cfg(target_os = "macos")]
+      let popup_builder = popup_builder.user_agent(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+      );
       let popup_builder = popup_builder
       .title(&popup_title)
       .on_download(move |_wv, event| {
@@ -1658,9 +1852,28 @@ impl SessionManager {
         }
         ok
       })
+      .on_page_load(move |_pw, payload| {
+        if let tauri::webview::PageLoadEvent::Finished = payload.event() {
+          if let Some(win) = app_popup_load.get_webview_window(&popup_label_for_load) {
+            let sync_js = format!(
+              "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+              if mgr_popup_load.auto_approve.load(Ordering::SeqCst) {
+                "true"
+              } else {
+                "false"
+              }
+            );
+            let _ = win.eval(&sync_js);
+          }
+        }
+      })
       .on_navigation(move |nav_url| {
         if !alive_popup_nav.load(Ordering::SeqCst)
-          || active_vid_popup_nav.load(Ordering::SeqCst) != view_instance_id
+          || !Self::is_view_visible_for_popup(
+            &active_vid_popup_nav,
+            &visible_extra_popup_nav,
+            view_instance_id,
+          )
         {
           if let Some(pw) = app_popup_nav.get_webview_window(&popup_label_for_close) {
             let _ = pw.close();
@@ -1720,6 +1933,8 @@ impl SessionManager {
 
       match popup_builder.build() {
         Ok(popup_window) => {
+          #[cfg(target_os = "macos")]
+          platform::attach_macos_popup_navigation_delegate(&popup_window);
           let mgr_slot = Arc::clone(&mgr_for_popup);
           let app_slot = app_for_popup.clone();
           let key_slot = key_for_popup.clone();
@@ -1738,7 +1953,7 @@ impl SessionManager {
     .on_download(move |_wv, event| {
       mgr_for_dl.handle_desktop_download_event(&app_for_dl, &pending_for_dl, event)
     })
-    .on_page_load(move |_wv, payload| {
+    .on_page_load(move |wv, payload| {
       if payload.url().as_str() == "about:blank" {
         return;
       }
@@ -1750,6 +1965,15 @@ impl SessionManager {
           load_gen_for_load.fetch_add(1, Ordering::SeqCst);
         }
         tauri::webview::PageLoadEvent::Finished => {
+          let sync_auto_js = format!(
+            "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+            if mgr_for_load.auto_approve.load(Ordering::SeqCst) {
+              "true"
+            } else {
+              "false"
+            }
+          );
+          let _ = wv.eval(&sync_auto_js);
           if !handle_page_load {
             return;
           }
@@ -1826,6 +2050,7 @@ impl SessionManager {
       let _ = entry.readiness.send_replace(Err(notice.clone()));
       Self::close_warm_entry(app, entry);
     }
+    self.sync_visible_extra_view_ids(locked);
     if locked.active_slot.as_ref().is_some_and(|slot| slot.view_instance_id == view_instance_id) {
       locked.active_slot = None;
       self.active_view_id.store(0, Ordering::SeqCst);
@@ -1850,7 +2075,7 @@ impl SessionManager {
   ) -> Result<(), String> {
     let main_win = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
     let (init_pos, init_size) = Self::initial_hidden_child_rect(&main_win);
-    let (proxy_url, timezone, provider_spec) = {
+    let (proxy_url, timezone, provider_spec, desktop_bridge_js) = {
         let locked = self.inner.lock().await;
         if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
           return Ok(());
@@ -1863,10 +2088,29 @@ impl SessionManager {
           .iter()
           .find(|account| account.provider_id == key.provider_id && account.uuid == key.uuid)
           .ok_or_else(|| "账号不存在，已阻止加载".to_string())?;
+        let remote_hosts = Self::collect_online_remote_control_hosts(&locked);
+        let os_label = if cfg!(target_os = "macos") {
+          "macOS"
+        } else if cfg!(target_os = "windows") {
+          "Windows"
+        } else {
+          "Linux"
+        };
+        let local_os = if locked.store.settings.computer_use.enabled {
+          Some(os_label)
+        } else {
+          None
+        };
+        let bridge_js = crate::desktop_tools::build_webview_desktop_bridge_js(
+          local_os,
+          &remote_hosts,
+          true,
+        );
         (
           Self::resolve_account_effective_proxy(&locked.store, account)?,
           account.timezone.clone(),
           spec,
+          bridge_js,
         )
     };
     let build = || self.build_desktop_account_webview(
@@ -1882,6 +2126,7 @@ impl SessionManager {
         Arc::new(AtomicBool::new(true)),
         Arc::clone(alive_flag),
         Arc::clone(load_gen),
+        &desktop_bridge_js,
     );
     #[cfg(windows)]
     let webview = platform::create_windows_account_webview(
@@ -1953,6 +2198,11 @@ impl SessionManager {
     let uses_proxy = proxy_url.is_some();
 
     platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
+    if key.provider_id.is_xiaodou() {
+      self.ensure_xiaodou_webview_cookies(app, key).await;
+    }
+    #[cfg(windows)]
+    platform::resume_windows_webview(webview);
     #[cfg(windows)]
     platform::configure_windows_timezone(webview, timezone.as_deref()).await?;
     #[cfg(not(windows))]
@@ -1960,26 +2210,30 @@ impl SessionManager {
     #[cfg(target_os = "macos")]
     platform::configure_desktop_proxy(webview, proxy_url).await?;
     #[cfg(target_os = "macos")]
-    if uses_proxy {
-      let mgr = Arc::clone(self);
-      let app = app.clone();
-      let key = key.clone();
-      platform::on_macos_navigation_failed(webview, move || {
-        let mgr = Arc::clone(&mgr);
+    {
+      let on_failed = if uses_proxy {
+        let mgr = Arc::clone(self);
         let app = app.clone();
         let key = key.clone();
-        tauri::async_runtime::spawn(async move {
-          mgr
-            .fail_initial_proxy_load(
-              &app,
-              key,
-              view_instance_id,
-              "页面加载失败，请检查该账号的代理地址和连接",
-            )
-            .await;
-        });
-      })
-      .await?;
+        Some(Box::new(move || {
+          let mgr = Arc::clone(&mgr);
+          let app = app.clone();
+          let key = key.clone();
+          tauri::async_runtime::spawn(async move {
+            mgr
+              .fail_initial_proxy_load(
+                &app,
+                key,
+                view_instance_id,
+                "页面加载失败，请检查该账号的代理地址和连接",
+              )
+              .await;
+          });
+        }) as Box<dyn Fn() + Send + 'static>)
+      } else {
+        None
+      };
+      platform::configure_macos_navigation_delegate(webview, on_failed).await?;
     }
     #[cfg(windows)]
     if uses_proxy {
@@ -2141,6 +2395,7 @@ impl SessionManager {
           probe_notify: Arc::new(tokio::sync::Notify::new()),
           last_used_ms: now_ms(),
           alive_flag: Arc::clone(&alive_flag),
+          suspended: Arc::new(AtomicBool::new(false)),
         },
       );
       let max_warm = Self::effective_max_warm_views(&locked.store.settings);
@@ -2497,6 +2752,20 @@ impl SessionManager {
     account: AccountRecord,
     allow_evict_for_group: bool,
   ) -> Result<Option<(u64, tokio::sync::watch::Receiver<Result<bool, String>>)>, String> {
+    self
+      .prewarm_desktop_account_internal(app, account, allow_evict_for_group, None, false)
+      .await
+  }
+
+  #[cfg(desktop)]
+  async fn prewarm_desktop_account_internal(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    account: AccountRecord,
+    allow_evict_for_group: bool,
+    min_capacity: Option<usize>,
+    ignore_proxy_conflict: bool,
+  ) -> Result<Option<(u64, tokio::sync::watch::Receiver<Result<bool, String>>)>, String> {
     let key = AccountKey {
       provider_id: account.provider_id,
       uuid: account.uuid.clone(),
@@ -2510,12 +2779,14 @@ impl SessionManager {
         return Err("账号资料正在清理".to_string());
       }
       if !allow_evict_for_group
+        && !ignore_proxy_conflict
         && locked.store.settings.isolate_same_proxy_keep_alive
         && Self::has_warm_proxy_conflict(&locked, &key)
       {
         return Ok(None);
       }
-      let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+      let max_warm = Self::effective_max_warm_views(&locked.store.settings)
+        .max(min_capacity.unwrap_or(0));
       if allow_evict_for_group && locked.warm_pool.len() >= max_warm {
         Self::evict_warm_pool_if_needed(
           app,
@@ -2550,10 +2821,12 @@ impl SessionManager {
       if let Some(entry) = locked.warm_pool.get(&key) {
         return Ok(Some((entry.view_instance_id, entry.readiness.subscribe())));
       }
-      let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+      let max_warm = Self::effective_max_warm_views(&locked.store.settings)
+        .max(min_capacity.unwrap_or(0));
       if locked.store.pending_cleanup.contains(&key)
         || locked.warm_pool.len() >= max_warm
         || (!allow_evict_for_group
+          && !ignore_proxy_conflict
           && locked.store.settings.isolate_same_proxy_keep_alive
           && Self::has_warm_proxy_conflict(&locked, &key))
         || !locked.store.accounts.iter().any(|record| {
@@ -2581,6 +2854,7 @@ impl SessionManager {
           probe_notify: Arc::new(tokio::sync::Notify::new()),
           last_used_ms: 0,
           alive_flag: Arc::clone(&alive_flag),
+          suspended: Arc::new(AtomicBool::new(false)),
         },
       );
       ready_rx
@@ -2787,7 +3061,11 @@ impl SessionManager {
     popup_label: String,
   ) {
     let mut locked = self.inner.lock().await;
-    if self.active_view_id.load(Ordering::SeqCst) != view_instance_id {
+    if !Self::is_view_visible_for_popup(
+      &self.active_view_id,
+      &self.visible_extra_view_ids,
+      view_instance_id,
+    ) {
       if let Some(pw) = app.get_webview_window(&popup_label) {
         let _ = pw.close();
       }
@@ -3440,6 +3718,10 @@ impl SessionManager {
                 "远程电脑".to_string(),
                 "当前没有在线且已开启远程控制的桌面端设备".to_string(),
               )
+            } else if let Err(err) =
+              crate::extensions::verify_remote_control_sync_access(&app_e, &webdav_cfg.url).await
+            {
+              (false, "远程电脑".to_string(), err)
             } else {
               let mut parts = Vec::new();
               let mut all_ok = true;
@@ -3873,9 +4155,20 @@ impl SessionManager {
           if !account_exists {
             None
           } else {
+            let is_visible = locked
+              .active_slot
+              .as_ref()
+              .is_some_and(|s| s.account_key == key)
+              || (!locked.desktop_extra_blocked
+                && locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == &key));
             locked.warm_pool.get(&key).and_then(|e| {
               if e.view_instance_id == view_instance_id && e.alive_flag.load(Ordering::SeqCst) {
-                Some((e.webview_label.clone(), e.popup_label.clone()))
+                Some((
+                  e.webview_label.clone(),
+                  e.popup_label.clone(),
+                  is_visible,
+                  e.suspended.load(Ordering::SeqCst),
+                ))
               } else {
                 None
               }
@@ -3883,7 +4176,7 @@ impl SessionManager {
           }
         };
 
-        let Some((wv_label, popup_label)) = labels_opt else {
+        let Some((wv_label, popup_label, is_visible, is_suspended)) = labels_opt else {
           let mut locked = mgr.inner.lock().await;
           if let Some(entry) = locked.warm_pool.get_mut(&key) {
             if entry.view_instance_id == view_instance_id {
@@ -3892,6 +4185,11 @@ impl SessionManager {
           }
           break;
         };
+
+        if is_suspended && popup_label.is_none() {
+          next_delay_ms = Some(60_000);
+          continue;
+        }
 
         if let Some(p_label) = popup_label {
           if let Some(p_wv) = app.get_webview(&p_label) {
@@ -4033,7 +4331,15 @@ impl SessionManager {
                 .await;
             });
           }
-          next_delay_ms = Some(if tick_count < 6 { 950 } else { 6500 });
+          next_delay_ms = Some(if tick_count < 6 {
+            950
+          } else if !is_visible {
+            60_000
+          } else if !mgr.main_window_focused.load(Ordering::SeqCst) {
+            30_000
+          } else {
+            6_500
+          });
         } else if probe.logged_out {
           consecutive_auth_ticks = 0;
           meta_center_probed = false;
@@ -4300,7 +4606,7 @@ impl SessionManager {
     key: &AccountKey,
     view_instance_id: u64,
   ) -> Option<ManagerSnapshot> {
-    if !Self::is_view_instance_valid(locked, key, view_instance_id) {
+    if key.provider_id.is_custom() || !Self::is_view_instance_valid(locked, key, view_instance_id) {
       return None;
     }
 
@@ -4379,6 +4685,9 @@ impl SessionManager {
     key: &AccountKey,
     summary: platform::CookieExpirySummary,
   ) {
+    if key.provider_id.is_custom() {
+      return;
+    }
     self.invalidate_windows_protocol_cookie_cache(key);
     let checked_at = now_ms();
     let snap_opt = {
@@ -4425,6 +4734,9 @@ impl SessionManager {
     key: AccountKey,
     force: bool,
   ) {
+    if key.provider_id.is_custom() {
+      return;
+    }
     const COOKIE_CHECK_COOLDOWN_MS: u64 = 10 * 60 * 1000;
     let now = now_ms();
 
@@ -4600,8 +4912,9 @@ impl SessionManager {
       }
     }
 
-    let needs_cookie_check =
-      became_authenticated || (target.cookie_expires_at_ms.is_none() && !target.cookie_session_only);
+    let needs_cookie_check = !key.provider_id.is_custom()
+      && (became_authenticated
+        || (target.cookie_expires_at_ms.is_none() && !target.cookie_session_only));
 
     let snap_opt = if changed {
       if locked.persist_metadata().is_ok() {
