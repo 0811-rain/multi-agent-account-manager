@@ -304,12 +304,14 @@ jobs:
         run: |
           apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-*.apk' | head -n 1)
           : "${apk:?Missing built APK}"
-          verify_out=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose "$apk")
-          echo "$verify_out"
           if [ "$APK_VARIANT" = "release" ]; then
+            verify_out=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --min-sdk-version 23 --verbose "$apk")
+            echo "$verify_out"
             echo "$verify_out" | grep -q "Verified using v1 scheme (JAR signing): true"
             echo "$verify_out" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
             echo "$verify_out" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
+          else
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose "$apk"
           fi
       - uses: actions/upload-artifact@v7
         with:
