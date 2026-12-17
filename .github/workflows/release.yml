@@ -226,6 +226,31 @@ jobs:
           workspaces: ./src-tauri -> target
       - run: npm ci
       - run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Set localized Android launcher name
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          res_dir = pathlib.Path("src-tauri/gen/android/app/src/main/res")
+          en_strings = res_dir / "values" / "strings.xml"
+          txt = en_strings.read_text(encoding="utf-8")
+          for key in ("app_name", "main_activity_title"):
+              txt = re.sub(
+                  rf'(<string name="{key}">)[^<]*(</string>)',
+                  r'\1Diehao\2',
+                  txt,
+              )
+          en_strings.write_text(txt, encoding="utf-8")
+          zh_dir = res_dir / "values-zh"
+          zh_dir.mkdir(parents=True, exist_ok=True)
+          zh_txt = txt
+          for key in ("app_name", "main_activity_title"):
+              zh_txt = re.sub(
+                  rf'(<string name="{key}">)[^<]*(</string>)',
+                  r'\1叠号\2',
+                  zh_txt,
+              )
+          (zh_dir / "strings.xml").write_text(zh_txt, encoding="utf-8")
+          PY
       - name: Pin Android compileSdk/targetSdk to 36
         run: |
           python3 - <<'PY'

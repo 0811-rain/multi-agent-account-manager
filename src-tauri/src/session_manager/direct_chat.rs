@@ -221,6 +221,7 @@ impl SessionManager {
         )
         .await
     } else if target_key.provider_id.is_cue() {
+      let _cue_guard = self.acquire_cue_ws_turn(&target_key.uuid).await;
       crate::protocol_cue::send_and_stream_reply(
         proxy_url.as_ref(),
         &cookie_header,
@@ -238,6 +239,18 @@ impl SessionManager {
         true,
         progress_tx.clone(),
         None,
+      )
+      .await
+    } else if target_key.provider_id.is_gemini() {
+      crate::protocol_gemini::send_and_stream_reply(
+        &dot_profile_dir,
+        &target_key.uuid,
+        proxy_url.as_ref(),
+        &cookie_header,
+        prompt,
+        attachments,
+        None,
+        progress_tx.clone(),
       )
       .await
     } else if target_key.provider_id.is_dot() {
@@ -297,6 +310,7 @@ impl SessionManager {
   pub(super) fn uses_native_direct_stage(acc: &AccountRecord) -> bool {
     acc.provider_id.is_cue()
       || acc.provider_id.is_dot()
+      || acc.provider_id.is_gemini()
       || (acc.provider_id.is_xiaodou() && (!cfg!(desktop) || acc.lightweight_chat))
       || (acc.auth_state == AuthState::Authenticated
         && (acc.provider_id.is_hark() || acc.provider_id.is_muse())
@@ -463,6 +477,9 @@ impl SessionManager {
     let Ok(u) = Url::parse(raw_url.trim()) else {
       return false;
     };
+    if provider_id.is_gemini() {
+      return u.scheme() == "gemini" && u.host_str().is_some();
+    }
     if u.scheme() != "https" {
       return false;
     }
@@ -557,10 +574,19 @@ impl SessionManager {
         bound_thread_url,
       )
     };
-    let cookie_header = self
-      .read_protocol_cookie_header_for_key(app, &key)
-      .await
-      .unwrap_or_default();
+    let cookie_header = match self.read_protocol_cookie_header_for_key(app, &key).await {
+      Ok(hdr) => hdr,
+      Err(err) => {
+        let mut locked = self.inner.lock().await;
+        if emit_notice {
+          locked.notice = Some(err);
+        }
+        let snap = Self::snapshot_from_locked(&locked);
+        drop(locked);
+        self.emit_snapshot(app, &snap);
+        return Ok(snap);
+      }
+    };
 
     if key.provider_id.is_hark() {
       match crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
@@ -714,6 +740,63 @@ impl SessionManager {
         }
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
+    } else if key.provider_id.is_gemini() {
+      match crate::protocol_gemini::resolve_session_info(
+        &profile_dir,
+        &key.uuid,
+        proxy_url.as_ref(),
+        &cookie_header,
+        true,
+      )
+      .await
+      {
+        crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          let resolved_id = st.email.or(st.display_name);
+          let _ = self
+            .apply_detected_metadata(
+              app,
+              key.clone(),
+              0,
+              resolved_id,
+              None,
+              st.avatar_url,
+              None,
+              None,
+              None,
+            )
+            .await;
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some("已验证 Gemini 登录 Cookie 并同步账号状态".to_string());
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+          self.apply_logged_out_state(app, key, 0).await;
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some(msg);
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+          let mut locked = self.inner.lock().await;
+          if emit_notice {
+            locked.notice = Some(err);
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          Ok(snap)
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
+      }
     } else if key.provider_id.is_dot() {
       match crate::protocol_dot::resolve_session_info(
         &profile_dir,
@@ -793,11 +876,19 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
-    if !provider_id.is_hark() && !provider_id.is_muse() && !provider_id.is_xiaodou() && !provider_id.is_dot() {
-      return Err("仅 Hark、Muse 与小豆账号支持切换模式".to_string());
+    if !provider_id.is_hark()
+      && !provider_id.is_muse()
+      && !provider_id.is_xiaodou()
+      && !provider_id.is_dot()
+      && !provider_id.is_gemini()
+    {
+      return Err("仅 Hark、Muse、Gemini 与小豆账号支持切换模式".to_string());
     }
     if provider_id.is_dot() && !enabled {
       return Err("Dot 仅支持原生协议模式".to_string());
+    }
+    if provider_id.is_gemini() && !enabled {
+      return Err("Gemini 仅支持原生协议模式（避免 Google WebView 风控）".to_string());
     }
     if provider_id.is_xiaodou() && !enabled && !cfg!(desktop) {
       return Err("小豆网页模式仅支持桌面端".to_string());
@@ -1939,6 +2030,18 @@ impl SessionManager {
         None,
       )
       .await
+    } else if target_key.provider_id.is_gemini() {
+      crate::protocol_gemini::send_and_stream_reply(
+        &dot_profile_dir,
+        &target_key.uuid,
+        proxy_url.as_ref(),
+        &cookie_header,
+        prompt_for_proto,
+        attachments,
+        bound_thread_url.as_deref(),
+        Some(prog_tx.clone()),
+      )
+      .await
     } else if target_key.provider_id.is_dot() {
       match crate::protocol_dot::send_and_stream_reply_with_meta(
         &dot_profile_dir,
@@ -1972,6 +2075,7 @@ impl SessionManager {
         },
       }
     } else {
+      let _cue_guard = mgr.acquire_cue_ws_turn(&target_key.uuid).await;
       match crate::protocol_cue::send_and_stream_reply_with_meta(
         proxy_url.as_ref(),
         &cookie_header,
@@ -2557,6 +2661,8 @@ impl SessionManager {
             && crate::protocol_cue::extract_cue_token(&cookie_header).is_none())
           || (key.provider_id.is_xiaodou()
             && crate::protocol_xiaodou::extract_xiaodou_session(&cookie_header).is_none())
+          || (key.provider_id.is_gemini()
+            && !crate::protocol_gemini::has_gemini_auth_cookie(&cookie_header))
       };
       if missing_auth {
         if let Ok(mut map) = mgr.direct_inflight_cancels.lock() {
@@ -2568,6 +2674,8 @@ impl SessionManager {
           "请点击「打开系统浏览器登录」完成 OpenAI 授权".to_string()
         } else if key.provider_id.is_xiaodou() {
           "缺少小豆（豆包）登录 Cookie，请切回网页登录或导入 Cookie".to_string()
+        } else if key.provider_id.is_gemini() {
+          "缺少 Gemini 登录 Cookie（需包含 __Secure-1PSID），请导入 Cookie".to_string()
         } else {
           "未读取到登录 Cookie，请切回网页端刷新或重新登录".to_string()
         };
@@ -2689,6 +2797,19 @@ impl SessionManager {
               None,
             )
             .await
+          } else if key.provider_id.is_gemini() {
+            let g_prompt = context_prompt.as_deref().unwrap_or(&content);
+            crate::protocol_gemini::send_and_stream_reply(
+              &dot_profile_dir,
+              &key.uuid,
+              proxy_url.as_ref(),
+              &cookie_header,
+              g_prompt,
+              &attachments,
+              bound_thread_url.as_deref(),
+              Some(prog_tx.clone()),
+            )
+            .await
           } else if key.provider_id.is_dot() {
             let dot_prompt = context_prompt.as_deref().unwrap_or(&content);
             match crate::protocol_dot::send_and_stream_reply_with_meta(
@@ -2724,6 +2845,7 @@ impl SessionManager {
               },
             }
           } else {
+            let _cue_guard = mgr.acquire_cue_ws_turn(&key.uuid).await;
             let cue_prompt = context_prompt.as_deref().unwrap_or(&content);
             match crate::protocol_cue::send_and_stream_reply_with_meta(
               proxy_url.as_ref(),

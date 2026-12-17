@@ -32,6 +32,128 @@ pub fn current_platform_name() -> &'static str {
 }
 
 #[cfg(desktop)]
+static PREVENT_SLEEP_ACTIVE: std::sync::atomic::AtomicBool =
+  std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(desktop, not(windows)))]
+static SLEEP_INHIBITOR_CHILD: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
+  std::sync::OnceLock::new();
+
+#[cfg(windows)]
+static WIN_SLEEP_TX: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::mpsc::Sender<bool>>>> =
+  std::sync::OnceLock::new();
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+  fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+#[cfg(desktop)]
+pub fn set_prevent_sleep(enabled: bool) {
+  PREVENT_SLEEP_ACTIVE.store(enabled, std::sync::atomic::Ordering::SeqCst);
+  #[cfg(target_os = "macos")]
+  {
+    let lock = SLEEP_INHIBITOR_CHILD.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+      let alive = guard
+        .as_mut()
+        .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+      if enabled {
+        if !alive {
+          *guard = None;
+          let pid = std::process::id().to_string();
+          if let Ok(child) = std::process::Command::new("/usr/bin/caffeinate")
+            .args(["-i", "-s", "-w", &pid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+          {
+            *guard = Some(child);
+          }
+        }
+      } else if let Some(mut child) = guard.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+      }
+    }
+  }
+  #[cfg(windows)]
+  {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    let lock = WIN_SLEEP_TX.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+      if guard.is_none() && enabled {
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        if std::thread::Builder::new()
+          .name("diehao-sleep-guard".to_string())
+          .spawn(move || {
+            while let Ok(on) = rx.recv() {
+              let flags = if on {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+              } else {
+                ES_CONTINUOUS
+              };
+              unsafe {
+                let _ = SetThreadExecutionState(flags);
+              }
+            }
+            unsafe {
+              let _ = SetThreadExecutionState(ES_CONTINUOUS);
+            }
+          })
+          .is_ok()
+        {
+          *guard = Some(tx);
+        }
+      }
+      if let Some(tx) = guard.as_ref() {
+        let _ = tx.send(enabled);
+      }
+    }
+  }
+  #[cfg(all(desktop, not(target_os = "macos"), not(windows)))]
+  {
+    let lock = SLEEP_INHIBITOR_CHILD.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+      let alive = guard
+        .as_mut()
+        .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+      if enabled {
+        if !alive {
+          *guard = None;
+          if let Ok(child) = std::process::Command::new("systemd-inhibit")
+            .args([
+              "--what=idle:sleep",
+              "--who=Diehao",
+              "--why=Prevent sleep enabled",
+              "--mode=block",
+              "cat",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+          {
+            *guard = Some(child);
+          }
+        }
+      } else if let Some(mut child) = guard.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+      }
+    }
+  }
+}
+
+#[cfg(desktop)]
+pub fn shutdown_prevent_sleep() {
+  set_prevent_sleep(false);
+}
+
+#[cfg(desktop)]
 pub fn open_external_browser(url: &str) -> Result<(), String> {
   let clean = url.trim();
   if clean.is_empty() {
@@ -2134,7 +2256,7 @@ pub async fn read_macos_cookies_for_url(
       unsafe { cookie_store.getAllCookies(&callback) };
     })
     .map_err(|_| "读取账号 Cookie 失败".to_string())?;
-  tokio::time::timeout(std::time::Duration::from_secs(10), receiver)
+  tokio::time::timeout(std::time::Duration::from_secs(15), receiver)
     .await
     .map_err(|_| "读取账号 Cookie 超时".to_string())?
     .map_err(|_| "读取账号 Cookie 中断".to_string())?
@@ -2156,8 +2278,9 @@ pub async fn write_macos_cookies_to_store(
     NSHTTPCookieValue, NSMutableDictionary, NSString, NSUUID,
   };
   use objc2_web_kit::WKWebsiteDataStore;
-  use std::cell::RefCell;
+  use std::cell::{Cell, RefCell};
   use std::ptr::NonNull;
+  use std::rc::Rc;
 
   if specs.is_empty() {
     return Ok(());
@@ -2248,10 +2371,40 @@ pub async fn write_macos_cookies_to_store(
         return;
       }
 
-      let ns_array = NSArray::from_retained_slice(&ns_cookies);
-      let sender_cell = RefCell::new(Some(sender));
+      let store_holder = Rc::new(RefCell::new(Some(store)));
+      let sender_holder = Rc::new(RefCell::new(Some(sender)));
       let cookie_store_for_set = cookie_store.clone();
+      let ns_cookies = Rc::new(ns_cookies);
+
+      let write_all: Rc<dyn Fn()> = {
+        let cookie_store_for_set = cookie_store_for_set.clone();
+        let ns_cookies = Rc::clone(&ns_cookies);
+        let store_holder = Rc::clone(&store_holder);
+        let sender_holder = Rc::clone(&sender_holder);
+        Rc::new(move || {
+          let total = ns_cookies.len();
+          let remaining = Rc::new(Cell::new(total));
+          for ck in ns_cookies.iter() {
+            let remaining = Rc::clone(&remaining);
+            let store_holder = Rc::clone(&store_holder);
+            let sender_holder = Rc::clone(&sender_holder);
+            let cb = block2::RcBlock::new(move || {
+              let left = remaining.get().saturating_sub(1);
+              remaining.set(left);
+              if left == 0 {
+                let _keep_store = store_holder.borrow_mut().take();
+                if let Some(tx) = sender_holder.borrow_mut().take() {
+                  let _ = tx.send(Ok(()));
+                }
+              }
+            });
+            unsafe { cookie_store_for_set.setCookie_completionHandler(ck, Some(&cb)) };
+          }
+        })
+      };
+
       let set_all_cb = block2::RcBlock::new(move |existing: NonNull<NSArray<NSHTTPCookie>>| {
+        let mut to_delete = Vec::new();
         for old in unsafe { existing.as_ref() }.to_vec() {
           let old_name = old.name().to_string();
           let old_dom = old.domain().to_string().to_ascii_lowercase();
@@ -2265,21 +2418,34 @@ pub async fn write_macos_cookies_to_store(
               .iter()
               .any(|(name, domain, path)| name == &old_name && domain == &old_dom && path == &old_path)
           {
-            unsafe { cookie_store_for_set.deleteCookie_completionHandler(&old, None) };
+            to_delete.push(old);
           }
         }
-        let sender_done = RefCell::new(sender_cell.borrow_mut().take());
-        let done_cb = block2::RcBlock::new(move || {
-          if let Some(tx) = sender_done.borrow_mut().take() {
-            let _ = tx.send(Ok(()));
-          }
-        });
-        unsafe { cookie_store_for_set.setCookies_completionHandler(&ns_array, Some(&done_cb)) };
+        if to_delete.is_empty() {
+          write_all();
+          return;
+        }
+        let del_remaining = Rc::new(Cell::new(to_delete.len()));
+        for old in &to_delete {
+          let del_remaining = Rc::clone(&del_remaining);
+          let write_all = Rc::clone(&write_all);
+          let del_cb = block2::RcBlock::new(move || {
+            let left = del_remaining.get().saturating_sub(1);
+            del_remaining.set(left);
+            if left == 0 {
+              write_all();
+            }
+          });
+          unsafe { cookie_store_for_set.deleteCookie_completionHandler(old, Some(&del_cb)) };
+        }
       });
       unsafe { cookie_store.getAllCookies(&set_all_cb) };
     })
     .map_err(|_| "写入账号 Cookie 失败".to_string())?;
-  receiver.await.map_err(|_| "写入账号 Cookie 中断".to_string())?
+  tokio::time::timeout(std::time::Duration::from_secs(15), receiver)
+    .await
+    .map_err(|_| "写入账号 Cookie 超时".to_string())?
+    .map_err(|_| "写入账号 Cookie 中断".to_string())?
 }
 
 #[cfg(target_os = "macos")]
@@ -2319,8 +2485,11 @@ pub async fn read_macos_cookie_specs_for_hosts(
         return;
       };
       let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, main_thread) };
+      let cookie_store = unsafe { store.httpCookieStore() };
+      let store_holder = RefCell::new(Some(store));
       let sender = RefCell::new(Some(sender));
       let callback = block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+        let _keep_store = store_holder.borrow_mut().take();
         let now_ms = crate::storage::now_ms();
         let mut out = Vec::new();
         for cookie in unsafe { cookies.as_ref() }.to_vec() {
@@ -2370,10 +2539,13 @@ pub async fn read_macos_cookie_specs_for_hosts(
           let _ = sender.send(Ok(out));
         }
       });
-  unsafe { store.httpCookieStore().getAllCookies(&callback) };
+      unsafe { cookie_store.getAllCookies(&callback) };
     })
     .map_err(|_| "读取账号 Cookie 失败".to_string())?;
-  receiver.await.map_err(|_| "读取账号 Cookie 中断".to_string())?
+  tokio::time::timeout(std::time::Duration::from_secs(15), receiver)
+    .await
+    .map_err(|_| "读取账号 Cookie 超时".to_string())?
+    .map_err(|_| "读取账号 Cookie 中断".to_string())?
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -4029,19 +4201,39 @@ where
           };
           let handler = callback_handler.clone();
           tauri::async_runtime::spawn(async move {
-            let mut buf = [0u8; 16384];
-            let n = socket.read(&mut buf).await.unwrap_or(0);
-            if n == 0 {
+            let mut req_bytes = Vec::with_capacity(2048);
+            let mut chunk = [0u8; 2048];
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while req_bytes.len() < 16384 {
+              let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+              if rem.is_zero() {
+                break;
+              }
+              match tokio::time::timeout(rem, socket.read(&mut chunk)).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                  req_bytes.extend_from_slice(&chunk[..n]);
+                  if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                  }
+                }
+                Ok(Err(_)) => break,
+              }
+            }
+            if req_bytes.is_empty() {
               return;
             }
-            let req_head = String::from_utf8_lossy(&buf[..n]);
+            let req_head = String::from_utf8_lossy(&req_bytes);
             let Some(callback_url) = parse_cue_callback_request_url(&req_head) else {
               let _ = socket
                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
               return;
             };
-            if crate::protocol_cue::extract_cue_callback_token(&callback_url, None).is_err() {
+            let valid_scheme = url::Url::parse(callback_url.trim())
+              .ok()
+              .is_some_and(|u| matches!(u.scheme(), "cue" | "cuedev"));
+            if !valid_scheme {
               let _ = socket
                 .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;

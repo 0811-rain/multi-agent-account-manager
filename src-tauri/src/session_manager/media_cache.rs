@@ -1834,12 +1834,14 @@ impl SessionManager {
     });
   }
 
-  pub(super) fn cancel_group_cue_watcher_for_account(&self, cue_uuid: &str) {
+  pub(super) fn cancel_group_cue_watcher_for_account(&self, cue_uuid: &str) -> bool {
     if let Ok(mut map) = self.group_cue_watchers.lock() {
       if let Some((_, tx)) = map.remove(cue_uuid) {
         let _ = tx.send(true);
+        return true;
       }
     }
+    false
   }
 
   pub(super) fn cancel_group_cue_watchers_for_group(&self, group_id: &str) {
@@ -1873,6 +1875,7 @@ impl SessionManager {
     timezone: Option<String>,
     hop_depth: u8,
   ) {
+    let stopped_listener = self.stop_cue_realtime_listener(&cue_uuid);
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     if let Ok(mut map) = self.group_cue_watchers.lock() {
       if let Some((_, old_tx)) = map.insert(cue_uuid.clone(), (group_id.clone(), cancel_tx.clone())) {
@@ -1883,6 +1886,9 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     let app_h = app.clone();
     tauri::async_runtime::spawn(async move {
+      if stopped_listener {
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+      }
       let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
       let mut idle_deadline =
         (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);

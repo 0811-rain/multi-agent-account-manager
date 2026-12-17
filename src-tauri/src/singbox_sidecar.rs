@@ -1655,10 +1655,15 @@ fn resolve_domain_strategy(enable_ipv6: bool, ipv4_route: bool) -> &'static str 
 }
 
 #[cfg(any(desktop, mobile, test))]
-fn build_dns_block(detour: &str, enable_ipv6: bool, ipv4_route: bool) -> Value {
+fn build_dns_block_with_mode(
+  detour: &str,
+  enable_ipv6: bool,
+  ipv4_route: bool,
+  allow_local: bool,
+) -> Value {
   let strategy = resolve_domain_strategy(enable_ipv6, ipv4_route);
   if ipv4_route {
-    if detour == "direct" {
+    if detour == "direct" && allow_local {
       return json!({
         "servers": [
           {
@@ -1696,6 +1701,11 @@ fn build_dns_block(detour: &str, enable_ipv6: bool, ipv4_route: bool) -> Value {
     "final": "direct_dns_v6",
     "strategy": strategy
   })
+}
+
+#[cfg(any(desktop, mobile, test))]
+fn build_dns_block(detour: &str, enable_ipv6: bool, ipv4_route: bool) -> Value {
+  build_dns_block_with_mode(detour, enable_ipv6, ipv4_route, !cfg!(mobile))
 }
 
 #[cfg(any(desktop, mobile, test))]
@@ -3268,6 +3278,12 @@ pub use desktop_runtime::{
   shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
 };
 
+#[cfg(desktop)]
+#[allow(dead_code)]
+pub fn last_sync_error() -> Option<String> {
+  None
+}
+
 #[cfg(mobile)]
 #[path = "singbox_mobile.rs"]
 mod mobile_runtime;
@@ -3276,8 +3292,9 @@ mod mobile_runtime;
 #[allow(unused_imports)]
 pub use mobile_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
-  get_skipped_pool_node_reason, probe_chained_proxy_temp, probe_subscription_node_temp,
-  shutdown_all, sync_runtime, test_subscription_nodes_temp, validate_subscription_nodes,
+  get_skipped_pool_node_reason, last_sync_error, probe_chained_proxy_temp,
+  probe_subscription_node_temp, shutdown_all, sync_runtime, test_subscription_nodes_temp,
+  validate_subscription_nodes,
 };
 
 #[cfg(not(any(desktop, mobile)))]
@@ -3560,6 +3577,12 @@ default            192.168.1.1        UGScIg                en0
     assert_eq!(dns_v6_only["strategy"], json!("ipv6_only"));
     assert_eq!(dns_v6_only["servers"][0]["type"], json!("udp"));
     assert_eq!(dns_v6_only["servers"][0]["server"], json!("2400:3200::1"));
+
+    let mobile_direct_v4 = build_dns_block_with_mode("direct", false, true, false);
+    assert_eq!(mobile_direct_v4["final"], json!("direct_dns"));
+    assert_eq!(mobile_direct_v4["servers"][0]["type"], json!("https"));
+    assert_eq!(mobile_direct_v4["servers"][0]["server"], json!("223.5.5.5"));
+    assert_eq!(mobile_direct_v4["servers"][0]["detour"], json!("direct"));
 
     let cfg_direct_v6 = build_singbox_test_config(&refs, 19881, None, true);
     assert_eq!(cfg_direct_v6["dns"]["strategy"], json!(expected_v6_strategy));

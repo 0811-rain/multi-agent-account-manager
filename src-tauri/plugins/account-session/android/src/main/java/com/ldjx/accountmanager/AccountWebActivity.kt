@@ -522,7 +522,7 @@ class AccountWebActivity : AppCompatActivity() {
                     };
                   }
                   const OrigWS = window.WebSocket;
-                  const skipWsHook = ['muse.ai', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com'].some((d) => initHost === d || initHost.endsWith('.' + d));
+                  const skipWsHook = ['muse.ai', 'metaaivm.com', 'ecto1usercontent.com', 'metaaiusercontent.com', 'hatch.ai', 'meta.ai', 'meta.com', 'hark.com', 'hark.ai', 'e2b.dev', 'e2b.app', 'daytona.io', 'browserbase.com', 'livekit.cloud', 'novnc.com'].some((d) => initHost === d || initHost.endsWith('.' + d));
                   if (!skipWsHook && typeof OrigWS === 'function') {
                     window.WebSocket = new Proxy(OrigWS, {
                       construct(target, args, newTarget) {

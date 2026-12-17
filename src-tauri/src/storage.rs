@@ -103,6 +103,8 @@ pub struct WebDavConfig {
   #[serde(default)]
   pub auto_include_proxy: bool,
   #[serde(default)]
+  pub auto_include_full_config: bool,
+  #[serde(default)]
   pub sync_passphrase: String,
   #[serde(default)]
   pub last_sync_at_ms: u64,
@@ -155,6 +157,7 @@ impl Default for WebDavConfig {
       auto_pull_on_resume: true,
       auto_push_interval_mins: default_auto_push_interval_mins(),
       auto_include_proxy: false,
+      auto_include_full_config: false,
       sync_passphrase: String::new(),
       last_sync_at_ms: 0,
       last_remote_exported_at_ms: 0,
@@ -496,7 +499,7 @@ pub fn normalize_local_brain_agent_keys(raw: &[String]) -> Vec<String> {
     if clean_id.is_empty()
       || (!matches!(
         clean_prefix,
-        "muse" | "hark" | "cue" | "xiaodou" | "dot" | "api" | "cli"
+        "muse" | "hark" | "cue" | "xiaodou" | "dot" | "gemini" | "api" | "cli"
       ) && crate::providers::ProviderId::parse(clean_prefix).is_none())
     {
       continue;
@@ -733,6 +736,8 @@ pub struct BatchImportAccountsResult {
 pub struct AppSettings {
   #[serde(default = "default_true")]
   pub minimize_to_tray: bool,
+  #[serde(default)]
+  pub prevent_sleep: bool,
   #[serde(default = "default_global_shortcut")]
   pub global_shortcut: String,
   #[serde(default = "default_ui_zoom_percent")]
@@ -799,6 +804,7 @@ impl Default for AppSettings {
   fn default() -> Self {
     Self {
       minimize_to_tray: true,
+      prevent_sleep: false,
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
@@ -2077,7 +2083,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("cookie_session_only"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-      let lightweight_chat = if provider_id.is_dot() {
+      let lightweight_chat = if provider_id.is_dot() || provider_id.is_gemini() {
         true
       } else {
         item_obj
@@ -2221,6 +2227,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .and_then(|v| v.as_bool())
     {
       settings.minimize_to_tray = minimize;
+    }
+    if let Some(prevent_sleep) = settings_obj
+      .get("preventSleep")
+      .or_else(|| settings_obj.get("prevent_sleep"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.prevent_sleep = prevent_sleep;
     }
     if let Some(shortcut) = settings_obj
       .get("globalShortcut")
@@ -2509,6 +2522,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .and_then(|v| v.as_bool())
       {
         settings.webdav.auto_include_proxy = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("autoIncludeFullConfig")
+        .or_else(|| webdav_obj.get("auto_include_full_config"))
+        .and_then(|v| v.as_bool())
+      {
+        settings.webdav.auto_include_full_config = v;
       }
       if let Some(v) = webdav_obj
         .get("syncPassphrase")

@@ -1912,6 +1912,20 @@ impl SessionManager {
       let _ = (url, proxy_raw, profile_dir);
       let parsed_uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
       platform::write_macos_cookies_to_store(app, parsed_uuid, specs, clear_hosts).await?;
+      let seeded_header = specs
+        .iter()
+        .filter(|c| !c.name.trim().is_empty())
+        .map(|c| format!("{}={}", c.name.trim(), c.value))
+        .collect::<Vec<_>>()
+        .join("; ");
+      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+        let cache_key = base_account_key(key);
+        if seeded_header.is_empty() {
+          cache.remove(&cache_key);
+        } else {
+          cache.insert(cache_key, (seeded_header, now_ms()));
+        }
+      }
       return Ok(None);
     }
 
@@ -2128,6 +2142,9 @@ impl SessionManager {
     if provider_id.is_muse() {
       crate::protocol_muse::invalidate_account_caches(&uuid);
     }
+    if provider_id.is_gemini() {
+      crate::protocol_gemini::clear_persisted_state(&profile_dir, &uuid);
+    }
     if provider_id.is_hark() {
       self.clear_pending_hark_login(&uuid);
     }
@@ -2138,6 +2155,9 @@ impl SessionManager {
         let mut locked = self.inner.lock().await;
         if provider_id.is_hark() && locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
           locked.hark_browser_waiting_uuid = None;
+        }
+        if provider_id.is_gemini() && locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+          locked.gemini_browser_waiting_uuid = None;
         }
         locked.account_page_errors.remove(&key);
         locked.prewarm_failed.remove(&key);
@@ -2153,7 +2173,7 @@ impl SessionManager {
           .iter_mut()
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
-          dot_protocol_mode = target.provider_id.is_dot();
+          dot_protocol_mode = target.provider_id.is_dot() || target.provider_id.is_gemini();
           xiaodou_protocol_mode = target.provider_id.is_xiaodou() && target.lightweight_chat;
           target.auth_state = if provider_id.is_custom() {
             AuthState::Authenticated
@@ -2356,6 +2376,10 @@ impl SessionManager {
       if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.dot_browser_waiting_uuid = None;
         locked.dot_oauth_authorize_url = None;
+      }
+      if provider_id.is_gemini() && locked.gemini_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+        self.cancel_pending_gemini_browser_login_for_uuid(&uuid);
+        locked.gemini_browser_waiting_uuid = None;
       }
       let active_matches = locked
         .active_slot

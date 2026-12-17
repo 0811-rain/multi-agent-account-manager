@@ -936,6 +936,7 @@ impl SessionManager {
   #[cfg(desktop)]
   pub fn shutdown_local_services(&self) {
     self.local_mcp.stop();
+    crate::platform::shutdown_prevent_sleep();
   }
 
   #[cfg(desktop)]

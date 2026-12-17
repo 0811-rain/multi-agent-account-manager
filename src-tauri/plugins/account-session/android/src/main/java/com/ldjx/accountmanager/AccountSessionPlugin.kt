@@ -6,6 +6,7 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
@@ -15,8 +16,11 @@ import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
@@ -213,6 +217,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var backCallbackInstalled: Boolean = false
 
+    private val localNetPermSeq = AtomicInteger(0)
+
     override fun load(webView: WebView) {
         if (backCallbackInstalled) return
         val compActivity = activity as? ComponentActivity ?: return
@@ -255,7 +261,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun subscribeEvents(invoke: Invoke) {
         val args = invoke.parseArgs(SubscribeEventsArgs::class.java)
-        AccountSessionCoordinator.setEventChannel(args.channel)
+        AccountSessionCoordinator.setEventChannel(activity.applicationContext, args.channel)
         invoke.resolve(JSObject())
     }
 
@@ -1094,6 +1100,45 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             put("deviceName", deviceName)
         }
         invoke.resolve(ret)
+    }
+
+    @Command
+    fun ensureLocalNetworkPermission(invoke: Invoke) {
+        if (Build.VERSION.SDK_INT < 37) {
+            invoke.resolve(JSObject().apply { put("granted", true) })
+            return
+        }
+        val permission = "android.permission.ACCESS_LOCAL_NETWORK"
+        if (ContextCompat.checkSelfPermission(activity, permission) == PackageManager.PERMISSION_GRANTED) {
+            invoke.resolve(JSObject().apply { put("granted", true) })
+            return
+        }
+        val compActivity = activity as? ComponentActivity
+        if (compActivity == null) {
+            invoke.resolve(JSObject().apply { put("granted", false) })
+            return
+        }
+        activity.runOnUiThread {
+            try {
+                val key = "maam_lan_perm_${localNetPermSeq.incrementAndGet()}"
+                var launcher: ActivityResultLauncher<String>? = null
+                launcher = compActivity.activityResultRegistry.register(
+                    key,
+                    ActivityResultContracts.RequestPermission(),
+                ) { granted ->
+                    launcher?.unregister()
+                    invoke.resolve(JSObject().apply { put("granted", granted) })
+                }
+                launcher.launch(permission)
+            } catch (t: Throwable) {
+                invoke.reject(
+                    t.message ?: AccountSessionLanguage.text(
+                        "请求本地网络权限失败",
+                        "Failed to request local network permission",
+                    ),
+                )
+            }
+        }
     }
 
     @Command

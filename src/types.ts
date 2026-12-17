@@ -139,6 +139,7 @@ export interface WebDavConfig {
   autoPullOnResume?: boolean;
   autoPushIntervalMins?: number;
   autoIncludeProxy?: boolean;
+  autoIncludeFullConfig?: boolean;
   syncDeviceId?: string;
   syncEventsCursor?: number;
   syncRealtimeEnabled?: boolean;
@@ -308,6 +309,7 @@ export interface LocalGatewayPoolTestResult {
 
 export interface AppSettings {
   minimizeToTray: boolean;
+  preventSleep?: boolean;
   globalShortcut: string;
   autoApprove: boolean;
   isolateSameProxyKeepAlive: boolean;
@@ -803,6 +805,7 @@ export interface ManagerSnapshot {
   harkBrowserWaitingUuid?: string | null;
   dotBrowserWaitingUuid?: string | null;
   dotOauthAuthorizeUrl?: string | null;
+  geminiBrowserWaitingUuid?: string | null;
   officialRelayUrl?: string | null;
   officialServerUrl?: string | null;
   protocolCaptureEnabled?: boolean;
@@ -867,6 +870,26 @@ export interface SyncImportSummary {
   mergedGroups: number;
   mergedExternalAgents: number;
   mergedProxyPools?: number;
+  mergedMcpServers?: number;
+  restoredAppConfig?: boolean;
+}
+
+export interface SpecialThanksItem {
+  name: string;
+  avatarDataUrl?: string | null;
+  note?: string | null;
+}
+
+export interface SpecialThanksInfo {
+  title: string;
+  subtitle: string;
+  footerTip: string;
+  updatedAt?: string | null;
+  qq: SpecialThanksItem[];
+  wechat: SpecialThanksItem[];
+  alipay: SpecialThanksItem[];
+  binance: SpecialThanksItem[];
+  source: string;
 }
 
 export interface ImportSyncBundleResponse {
@@ -932,7 +955,10 @@ export interface CommunityQrInfo {
   subtitle: string;
   qrDataUrl: string | null;
   wechatQrDataUrl: string | null;
+  qr2DataUrl?: string | null;
+  wechatQr2DataUrl?: string | null;
   wechatId: string;
+  qqGroup2?: string;
   telegramUrl: string;
   groupTip: string;
   githubUrl: string;
