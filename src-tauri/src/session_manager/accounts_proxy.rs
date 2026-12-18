@@ -86,6 +86,7 @@ impl SessionManager {
         true,
       )
       .await?;
+    crate::observability::record_feature("account.create");
     Ok(snap_opt.unwrap_or(self.get_snapshot().await))
   }
 
@@ -1247,6 +1248,7 @@ impl SessionManager {
     bypass_tun: bool,
     enable_ipv6: Option<bool>,
   ) -> Result<Vec<ProxyPoolNodeTestResult>, String> {
+    crate::observability::record_feature("proxy_pool.test");
     let has_nonempty_manual = raw_proxies
       .iter()
       .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));

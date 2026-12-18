@@ -13945,10 +13945,19 @@ body.wx-col-resizing * {
   border-radius: 999px;
   font-size: 14px;
   line-height: 1;
+  color: var(--text-sub);
+  border: 1px solid var(--border);
+  background: var(--lg-item-bg, rgba(127, 127, 127, 0.08));
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+.modal-close-x svg {
+  width: 12px;
+  height: 12px;
+  display: block;
 }
 
 .settings-modal-card.is-two-col .settings-tab-body {
@@ -14402,8 +14411,9 @@ body.wx-col-resizing * {
   position: fixed;
   inset: 0;
   z-index: 90;
-  align-items: flex-end;
-  justify-content: center;
+  align-items: stretch;
+  justify-content: flex-end;
+  overflow: hidden;
   padding: 0;
   background: rgba(9, 13, 26, 0.34);
   backdrop-filter: none;

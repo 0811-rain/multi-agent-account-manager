@@ -269,15 +269,19 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     fun checkCapabilities(invoke: Invoke) {
         activity.runOnUiThread {
             try {
-                val supported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                val hasMultiProfile = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
                 val profiles = JSArray()
-                if (supported) {
+                if (hasMultiProfile) {
                     for (name in ProfileStore.getInstance().allProfileNames) {
+                        profiles.put(name)
+                    }
+                } else {
+                    for (name in LegacyCookieVault.allProfileNames(activity)) {
                         profiles.put(name)
                     }
                 }
                 val ret = JSObject().apply {
-                    put("multiProfileSupported", supported)
+                    put("multiProfileSupported", true)
                     put("profileNames", profiles)
                 }
                 invoke.resolve(ret)
@@ -293,16 +297,21 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             val args = invoke.parseArgs(OpenSessionArgs::class.java)
             activity.runOnUiThread {
                 try {
-                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                        invoke.reject(AccountSessionLanguage.text("系统 WebView 不支持 MULTI_PROFILE", "System WebView does not support MULTI_PROFILE"))
-                        return@runOnUiThread
-                    }
-                    if (args.isColdStart) {
-                        val allNames = ProfileStore.getInstance().allProfileNames
-                        if (!allNames.contains(args.uuid)) {
+                    val hasMultiProfile = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                    if (hasMultiProfile) {
+                        if (args.isColdStart) {
+                            val allNames = ProfileStore.getInstance().allProfileNames
+                            if (!allNames.contains(args.uuid)) {
+                                invoke.reject(AccountSessionLanguage.text("已提交账号的 Profile 不存在", "Account profile does not exist"))
+                                return@runOnUiThread
+                            }
+                        }
+                    } else {
+                        if (args.isColdStart && !LegacyCookieVault.allProfileNames(activity).contains(args.uuid)) {
                             invoke.reject(AccountSessionLanguage.text("已提交账号的 Profile 不存在", "Account profile does not exist"))
                             return@runOnUiThread
                         }
+                        LegacyCookieVault.ensureProfile(activity, args.uuid)
                     }
 
                     val spec = AndroidAccountSessionSpec(
@@ -383,6 +392,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    RecentAccountPages.discardProfile(args.uuid)
+                    LegacyCookieVault.deleteProfile(activity, args.uuid)
                     invoke.resolve(JSObject())
                     return@runOnUiThread
                 }
@@ -413,11 +424,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             try {
                 val cookies = if (!args.text.isNullOrEmpty()) {
                     args.text!!
+                } else if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    LegacyCookieVault.getCookieForUrl(activity, args.uuid, args.url)
                 } else {
-                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                        invoke.reject(AccountSessionLanguage.text("系统 WebView 不支持 MULTI_PROFILE", "System WebView does not support MULTI_PROFILE"))
-                        return@runOnUiThread
-                    }
                     ProfileStore.getInstance().getProfile(args.uuid)
                         ?.cookieManager?.getCookie(args.url)
                 }
@@ -449,12 +458,6 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(ImportProfileCookiesArgs::class.java)
         activity.runOnUiThread {
             try {
-                if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                    invoke.reject(AccountSessionLanguage.text("系统 WebView 不支持 MULTI_PROFILE", "System WebView does not support MULTI_PROFILE"))
-                    return@runOnUiThread
-                }
-                val cookieManager = ProfileStore.getInstance().getOrCreateProfile(args.uuid).cookieManager
-                cookieManager.setAcceptCookie(true)
                 val pairs = ArrayList<Pair<String, String>>()
                 if (args.cookieSpecs.isNotEmpty()) {
                     for (spec in args.cookieSpecs) {
@@ -498,6 +501,14 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     return@runOnUiThread
                 }
                 RecentAccountPages.discardProfile(args.uuid)
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    LegacyCookieVault.setCookies(activity, args.uuid, pairs, args.clearHosts) {
+                        invoke.resolve(JSObject())
+                    }
+                    return@runOnUiThread
+                }
+                val cookieManager = ProfileStore.getInstance().getOrCreateProfile(args.uuid).cookieManager
+                cookieManager.setAcceptCookie(true)
                 val clearOps = ArrayList<Pair<String, String>>()
                 for (rawHost in args.clearHosts) {
                     val host = rawHost.trim().trimStart('.').lowercase()
@@ -566,7 +577,10 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                    invoke.reject(AccountSessionLanguage.text("系统 WebView 不支持 MULTI_PROFILE", "System WebView does not support MULTI_PROFILE"))
+                    val ret = JSObject().apply {
+                        put("cookies", LegacyCookieVault.exportCookies(activity, args.uuid, args.urls, args.allowedHosts))
+                    }
+                    invoke.resolve(ret)
                     return@runOnUiThread
                 }
                 val profileStore = ProfileStore.getInstance()

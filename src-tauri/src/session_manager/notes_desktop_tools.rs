@@ -140,6 +140,7 @@ impl SessionManager {
         locked.store.notes.truncate(500);
       }
       locked.persist_metadata()?;
+      crate::observability::record_feature("note.save");
       self.mark_store_dirty();
       let saved_note = locked
         .store

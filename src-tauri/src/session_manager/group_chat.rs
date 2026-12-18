@@ -1785,6 +1785,7 @@ impl SessionManager {
     reply_to_id: Option<String>,
     template_id: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
+    crate::observability::record_feature("chat.group.send");
     self
       .send_group_message_inner(app, group_id, content, target_members, auto_channels, None, attachments, reply_to_id, template_id, None)
       .await

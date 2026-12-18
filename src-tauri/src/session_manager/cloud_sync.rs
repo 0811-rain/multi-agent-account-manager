@@ -4301,6 +4301,7 @@ impl SessionManager {
       }
       (synced_cfg, pull)
     };
+    self.trigger_telemetry_flush();
 
     if should_pull {
       self.run_cloud_auto_pull(app, false).await;

@@ -658,7 +658,7 @@ pub async fn flush_telemetry_once(
     "installId": st.install_id,
     "platform": normalized_platform_name(),
     "arch": std::env::consts::ARCH,
-    "osVersion": std::env::consts::OS,
+    "osVersion": os_info_label(),
     "appVersion": env!("CARGO_PKG_VERSION"),
     "locale": locale,
     "isPro": is_pro,

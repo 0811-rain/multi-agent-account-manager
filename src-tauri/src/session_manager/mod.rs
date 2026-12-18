@@ -3950,11 +3950,21 @@ impl SessionManager {
   pub fn start_observability_loop(self: &Arc<Self>) {
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
-      tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+      tokio::time::sleep(std::time::Duration::from_secs(5)).await;
       loop {
         mgr.flush_telemetry_tick().await;
-        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
       }
+    });
+  }
+
+  pub fn trigger_telemetry_flush(self: &Arc<Self>) {
+    if !crate::observability::is_telemetry_enabled() {
+      return;
+    }
+    let mgr = Arc::clone(self);
+    tauri::async_runtime::spawn(async move {
+      mgr.flush_telemetry_tick().await;
     });
   }
 
