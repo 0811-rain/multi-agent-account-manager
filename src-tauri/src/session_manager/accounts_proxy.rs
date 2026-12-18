@@ -2019,14 +2019,27 @@ impl SessionManager {
         let _ = wv.close();
       }
       if apply_res.is_ok() {
-        self.invalidate_windows_protocol_cookie_cache(key);
+        let seeded_header = specs
+          .iter()
+          .filter(|c| !c.name.trim().is_empty())
+          .map(|c| format!("{}={}", c.name.trim(), c.value))
+          .collect::<Vec<_>>()
+          .join("; ");
+        if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+          let cache_key = base_account_key(key);
+          if seeded_header.is_empty() {
+            cache.remove(&cache_key);
+          } else {
+            cache.insert(cache_key, (seeded_header, now_ms()));
+          }
+        }
       }
       apply_res
     }
 
     #[cfg(mobile)]
     {
-      let _ = (self, proxy_raw, profile_dir);
+      let _ = (proxy_raw, profile_dir);
       let headers = specs
         .iter()
         .map(platform::imported_cookie_to_set_cookie_header)
@@ -2053,7 +2066,20 @@ impl SessionManager {
         clear_hosts.to_vec(),
       )
       .await?;
-      self.invalidate_windows_protocol_cookie_cache(key);
+      let seeded_header = specs
+        .iter()
+        .filter(|c| !c.name.trim().is_empty())
+        .map(|c| format!("{}={}", c.name.trim(), c.value))
+        .collect::<Vec<_>>()
+        .join("; ");
+      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+        let cache_key = base_account_key(key);
+        if seeded_header.is_empty() {
+          cache.remove(&cache_key);
+        } else {
+          cache.insert(cache_key, (seeded_header, now_ms()));
+        }
+      }
       Ok(None)
     }
 
@@ -2137,7 +2163,7 @@ impl SessionManager {
         &cookie_hosts,
       )
       .await?;
-    self.invalidate_windows_protocol_cookie_cache(&key);
+    crate::observability::record_feature("account.import_cookie");
     Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
     if provider_id.is_muse() {
       crate::protocol_muse::invalidate_account_caches(&uuid);

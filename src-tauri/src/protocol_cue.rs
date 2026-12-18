@@ -175,10 +175,12 @@ pub async fn exchange_login_code_for_token(
   let client = build_protocol_http_client(proxy_url, 20)?;
   let data = match cue_rpc_post(
     &client,
+    proxy_url,
     "",
     None,
     "user.v1.UserAuthPublicService/ExchangeTokenByCode",
     serde_json::json!({ "token": clean_code }),
+    false,
   )
   .await
   {
@@ -410,10 +412,12 @@ fn cue_rpc_headers(cookie_header: &str, token: Option<&str>) -> reqwest::header:
 
 async fn cue_rpc_post(
   client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   token: Option<&str>,
   service_method: &str,
   body: Value,
+  idempotent: bool,
 ) -> ProtocolOutcome<Value> {
   let url = format!("{CUE_API_ORIGIN}/{service_method}");
   let resp = match client
@@ -424,7 +428,44 @@ async fn cue_rpc_post(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Cue RPC 请求失败: {e}")),
+    Err(first_err) => {
+      let should_retry = if idempotent {
+        crate::protocol_client::is_retryable_transport_or_tls_error(&first_err)
+      } else {
+        crate::protocol_client::is_pre_send_connect_or_tls_error(&first_err)
+      };
+      if !should_retry {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "Cue RPC 请求失败: {}",
+          crate::protocol_client::format_reqwest_error(&first_err)
+        ));
+      }
+      crate::protocol_client::evict_protocol_http_client(proxy_url);
+      let fresh = match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 45) {
+        Ok(c) => c,
+        Err(_) => {
+          return ProtocolOutcome::FallbackWebView(format!(
+            "Cue RPC 请求失败: {}",
+            crate::protocol_client::format_reqwest_error(&first_err)
+          ));
+        }
+      };
+      match fresh
+        .post(&url)
+        .headers(cue_rpc_headers(cookie_header, token))
+        .json(&body)
+        .send()
+        .await
+      {
+        Ok(r) => r,
+        Err(retry_err) => {
+          return ProtocolOutcome::FallbackWebView(format!(
+            "Cue RPC 请求失败: {}",
+            crate::protocol_client::format_reqwest_error(&retry_err)
+          ));
+        }
+      }
+    }
   };
 
   let status = resp.status();
@@ -475,10 +516,12 @@ pub async fn check_session(
   };
   let data = match cue_rpc_post(
     &client,
+    proxy_url,
     cookie_header,
     token.as_deref(),
     "user.v1.UserService/UserInfo",
     serde_json::json!({}),
+    true,
   )
   .await
   {
@@ -519,10 +562,12 @@ pub async fn check_session(
   let trace = std::env::var("MAAM_CUE_TRACE").as_deref() == Ok("1");
   let credits_val = match cue_rpc_post(
     &client,
+    proxy_url,
     cookie_header,
     token.as_deref(),
     "user.v1.UserService/GetAvailableCredits",
     serde_json::json!({}),
+    true,
   )
   .await
   {
@@ -532,10 +577,12 @@ pub async fn check_session(
   let free_quota_val = if credits_val.is_none() {
     match cue_rpc_post(
       &client,
+      proxy_url,
       cookie_header,
       token.as_deref(),
       "user.v1.UserService/GetFreeQuota",
       serde_json::json!({}),
+      true,
     )
     .await
     {
@@ -830,6 +877,7 @@ pub async fn list_cue_agents(
   };
   let list_val = match cue_rpc_post(
     &client,
+    proxy_url,
     cookie_header,
     token.as_deref(),
     "agents.v1.AgentsService/ListAgentsV2",
@@ -839,6 +887,7 @@ pub async fn list_cue_agents(
       "channelsOffset": 0,
       "channelsLimit": 1
     }),
+    true,
   )
   .await
   {
@@ -852,10 +901,12 @@ pub async fn list_cue_agents(
   if agents.is_empty() {
     if let ProtocolOutcome::Ok(init_val) = cue_rpc_post(
       &client,
+      proxy_url,
       cookie_header,
       token.as_deref(),
       "agents.v1.AgentsService/InitManusAgent",
       serde_json::json!({}),
+      false,
     )
     .await
     {
@@ -869,6 +920,7 @@ pub async fn list_cue_agents(
 
 async fn resolve_session_uid(
   client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   token: Option<&str>,
   bound_thread_url: Option<&str>,
@@ -880,6 +932,7 @@ async fn resolve_session_uid(
 
   let list_val = match cue_rpc_post(
     client,
+    proxy_url,
     cookie_header,
     token,
     "agents.v1.AgentsService/ListAgentsV2",
@@ -889,6 +942,7 @@ async fn resolve_session_uid(
       "channelsOffset": 0,
       "channelsLimit": 1
     }),
+    true,
   )
   .await
   {
@@ -933,10 +987,12 @@ async fn resolve_session_uid(
 
   let init_val = match cue_rpc_post(
     client,
+    proxy_url,
     cookie_header,
     token,
     "agents.v1.AgentsService/InitManusAgent",
     serde_json::json!({}),
+    false,
   )
   .await
   {
@@ -1497,7 +1553,13 @@ async fn open_cue_socketio_ws(
     let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, "api.manus.im", 443).await
     {
       Ok(s) => s,
-      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Cue WS 代理连接失败: {e}")),
+      Err(e) => {
+        if attempt < retry_delays_ms.len() {
+          tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+          continue;
+        }
+        return ProtocolOutcome::FallbackWebView(format!("Cue WS 代理连接失败: {e}"));
+      }
     };
 
     match tokio::time::timeout(
@@ -1512,14 +1574,29 @@ async fn open_cue_socketio_ws(
       }
       Ok(Err(e)) => {
         let (status_opt, err_msg) = format_ws_handshake_error(&e);
-        let retryable = matches!(status_opt, Some(409 | 429 | 502 | 503));
+        let low_err = err_msg.to_ascii_lowercase();
+        let tls_or_io_retryable = status_opt.is_none()
+          && (low_err.contains("tls")
+            || low_err.contains("ssl")
+            || low_err.contains("handshake")
+            || low_err.contains("eof")
+            || low_err.contains("reset")
+            || low_err.contains("broken pipe")
+            || low_err.contains("io"));
+        let retryable = matches!(status_opt, Some(409 | 429 | 502 | 503)) || tls_or_io_retryable;
         if retryable && attempt < retry_delays_ms.len() {
           tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
           continue;
         }
         return ProtocolOutcome::FallbackWebView(err_msg);
       }
-      Err(_) => return ProtocolOutcome::FallbackWebView("Cue WS 握手超时".to_string()),
+      Err(_) => {
+        if attempt < retry_delays_ms.len() {
+          tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+          continue;
+        }
+        return ProtocolOutcome::FallbackWebView("Cue WS 握手超时".to_string());
+      }
     }
   }
   let mut ws = match ws_opt {
@@ -1667,7 +1744,7 @@ pub async fn send_and_stream_reply_with_meta(
   };
 
   let (session_uid, thread_url) =
-    match resolve_session_uid(&client, cookie_header, token.as_deref(), bound_thread_url).await {
+    match resolve_session_uid(&client, proxy_url, cookie_header, token.as_deref(), bound_thread_url).await {
       ProtocolOutcome::Ok(pair) => pair,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -1955,7 +2032,7 @@ pub async fn fetch_session_messages(
   };
 
   let (session_uid, thread_url) =
-    match resolve_session_uid(&client, cookie_header, token.as_deref(), bound_thread_url).await {
+    match resolve_session_uid(&client, proxy_url, cookie_header, token.as_deref(), bound_thread_url).await {
       ProtocolOutcome::Ok(pair) => pair,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -2027,7 +2104,7 @@ pub async fn run_cue_session_listener(
   };
 
   let (session_uid, thread_url) =
-    match resolve_session_uid(&client, cookie_header, token.as_deref(), bound_thread_url).await {
+    match resolve_session_uid(&client, proxy_url, cookie_header, token.as_deref(), bound_thread_url).await {
       ProtocolOutcome::Ok(pair) => pair,
       ProtocolOutcome::NeedsAuth(m) => return CueListenerOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return CueListenerOutcome::Disconnected(m),

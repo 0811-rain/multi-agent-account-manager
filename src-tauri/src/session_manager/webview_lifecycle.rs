@@ -1878,6 +1878,8 @@ impl SessionManager {
           }
         } else if is_finished && popup_downloaded_dl.load(Ordering::SeqCst) {
           if let Some(pw) = popup_app_dl.get_webview_window(&popup_label_for_dl) {
+            #[cfg(target_os = "macos")]
+            platform::detach_macos_popup_navigation_delegate(&pw);
             let _ = pw.close();
           }
         }
@@ -1907,12 +1909,16 @@ impl SessionManager {
           )
         {
           if let Some(pw) = app_popup_nav.get_webview_window(&popup_label_for_close) {
+            #[cfg(target_os = "macos")]
+            platform::detach_macos_popup_navigation_delegate(&pw);
             let _ = pw.close();
           }
           return false;
         }
         if key_popup_nav.provider_id.is_cue() && matches!(nav_url.scheme(), "cuedev" | "cue") {
           if let Some(pw) = app_popup_nav.get_webview_window(&popup_label_for_close) {
+            #[cfg(target_os = "macos")]
+            platform::detach_macos_popup_navigation_delegate(&pw);
             let _ = pw.close();
           }
           let mgr_cb = Arc::clone(&mgr_popup_nav);
@@ -1933,6 +1939,8 @@ impl SessionManager {
           }
           NavigationDecision::ExternalGoogleOAuth => {
             if let Some(pw) = app_popup_nav.get_webview_window(&popup_label_for_close) {
+              #[cfg(target_os = "macos")]
+              platform::detach_macos_popup_navigation_delegate(&pw);
               let _ = pw.close();
             }
             let mgr_ext = Arc::clone(&mgr_popup_nav);
@@ -1954,6 +1962,8 @@ impl SessionManager {
             if matches!(target.scheme(), "https" | "http") {
               let _ = open::that_detached(target.as_str());
               if let Some(pw) = app_popup_nav.get_webview_window(&popup_label_for_close) {
+                #[cfg(target_os = "macos")]
+                platform::detach_macos_popup_navigation_delegate(&pw);
                 let _ = pw.close();
               }
             }
@@ -2212,6 +2222,8 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
         drop(locked);
+        #[cfg(target_os = "macos")]
+        platform::detach_macos_navigation_delegate(webview);
         let _ = webview.close();
         return Ok(());
       }
@@ -2311,25 +2323,98 @@ impl SessionManager {
       .await?;
     }
 
-    let entry_url = entry_url_str
+    let entry_url: Url = entry_url_str
       .parse()
       .map_err(|err| format!("服务入口地址错误: {err}"))?;
     {
       let locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
         drop(locked);
+        #[cfg(target_os = "macos")]
+        platform::detach_macos_navigation_delegate(webview);
         let _ = webview.close();
         return Ok(());
       }
     }
-    webview.navigate(entry_url).map_err(|err| format!("导航到服务入口失败: {err}"))?;
+    webview.navigate(entry_url.clone()).map_err(|err| format!("导航到服务入口失败: {err}"))?;
+
+    {
+      let mgr = Arc::clone(self);
+      let app = app.clone();
+      let key = key.clone();
+      let entry_url_early = entry_url;
+      let load_gen_early = Arc::clone(load_gen);
+      tauri::async_runtime::spawn(async move {
+        for wait_ms in [2500_u64, 2000_u64, 2500_u64] {
+          tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+          let probe_target = {
+            let locked = mgr.inner.lock().await;
+            let is_fg_waiting = locked.active_slot.as_ref().is_some_and(|s| {
+              s.account_key == key && s.view_instance_id == view_instance_id && !s.committed
+            });
+            if !is_fg_waiting {
+              None
+            } else {
+              locked.warm_pool.get(&key).and_then(|entry| {
+                if entry.view_instance_id != view_instance_id
+                  || !entry.alive_flag.load(Ordering::SeqCst)
+                  || entry.navigation_reached
+                  || entry.paint_ready
+                {
+                  None
+                } else {
+                  Some((entry.webview_label.clone(), Arc::clone(&entry.alive_flag)))
+                }
+              })
+            }
+          };
+          let Some((wv_label, alive_flag)) = probe_target else {
+            return;
+          };
+          if !alive_flag.load(Ordering::SeqCst) {
+            return;
+          }
+          let Some(wv) = app.get_webview(&wv_label) else {
+            return;
+          };
+          if Self::eval_paint_ready(&wv).await {
+            if !alive_flag.load(Ordering::SeqCst) {
+              return;
+            }
+            let already_reached = {
+              let locked = mgr.inner.lock().await;
+              locked.warm_pool.get(&key).is_none_or(|entry| {
+                entry.view_instance_id != view_instance_id
+                  || entry.navigation_reached
+                  || entry.paint_ready
+              })
+            };
+            if already_reached {
+              return;
+            }
+            let expected_gen = load_gen_early.fetch_add(1, Ordering::SeqCst) + 1;
+            mgr
+              .wait_paint_and_finalize_desktop(
+                &app,
+                key,
+                view_instance_id,
+                entry_url_early,
+                expected_gen,
+                false,
+              )
+              .await;
+            return;
+          }
+        }
+      });
+    }
 
     if uses_proxy {
       let mgr = Arc::clone(self);
       let app = app.clone();
       let key = key.clone();
       tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
         mgr.fail_initial_proxy_load(
           &app,
           key,
@@ -2575,6 +2660,7 @@ impl SessionManager {
           let _ = wv.eval("window.__maamReadySince = 0; window.__maamReadyFrames = 0;");
         }
       }
+      let max_fg_wait_ms: u64 = if reset_paint_state { 350 } else { 1000 };
       let mut fg_wait_started: Option<std::time::Instant> = None;
       for tick in 0..100 {
         if !alive_flag.load(Ordering::SeqCst)
@@ -2590,7 +2676,7 @@ impl SessionManager {
         };
         if is_fg_now {
           let started = fg_wait_started.get_or_insert_with(std::time::Instant::now);
-          if started.elapsed() >= std::time::Duration::from_millis(2500) {
+          if started.elapsed() >= std::time::Duration::from_millis(max_fg_wait_ms) {
             break;
           }
         } else {
@@ -2599,6 +2685,9 @@ impl SessionManager {
         let Some(wv) = app.get_webview(&wv_label) else {
           return;
         };
+        #[cfg(windows)]
+        let sleep_ms = if is_fg_now { 80 } else { 150 };
+        #[cfg(not(windows))]
         let sleep_ms = if is_fg_now {
           if tick < 20 { 50 } else { 100 }
         } else if tick < 20 {
@@ -2612,7 +2701,8 @@ impl SessionManager {
           continue;
         }
         if Self::eval_paint_ready(&wv).await {
-          tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+          #[cfg(target_os = "macos")]
+          tokio::time::sleep(std::time::Duration::from_millis(16)).await;
           if !alive_flag.load(Ordering::SeqCst)
             || load_gen.load(Ordering::SeqCst) != expected_load_gen
           {
@@ -3114,24 +3204,32 @@ impl SessionManager {
       view_instance_id,
     ) {
       if let Some(pw) = app.get_webview_window(&popup_label) {
+        #[cfg(target_os = "macos")]
+        platform::detach_macos_popup_navigation_delegate(&pw);
         let _ = pw.close();
       }
       return;
     }
     let Some(entry) = locked.warm_pool.get_mut(&key) else {
       if let Some(pw) = app.get_webview_window(&popup_label) {
+        #[cfg(target_os = "macos")]
+        platform::detach_macos_popup_navigation_delegate(&pw);
         let _ = pw.close();
       }
       return;
     };
     if entry.view_instance_id != view_instance_id {
       if let Some(pw) = app.get_webview_window(&popup_label) {
+        #[cfg(target_os = "macos")]
+        platform::detach_macos_popup_navigation_delegate(&pw);
         let _ = pw.close();
       }
       return;
     }
     if let Some(prev_popup) = entry.popup_label.replace(popup_label) {
       if let Some(pw) = app.get_webview_window(&prev_popup) {
+        #[cfg(target_os = "macos")]
+        platform::detach_macos_popup_navigation_delegate(&pw);
         let _ = pw.close();
       }
     }

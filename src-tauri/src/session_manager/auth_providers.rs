@@ -19,14 +19,17 @@ impl SessionManager {
           .collect::<Vec<_>>()
           .join("; ")
       };
-      let mut res = platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts.clone())
-        .await
-        .map(format_specs);
-      if res.as_ref().map_or(true, |h| h.trim().is_empty()) {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        res = platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts)
+      let mut res = Err("uninitialized".to_string());
+      for (idx, delay_ms) in [0u64, 250, 500].iter().enumerate() {
+        if *delay_ms > 0 {
+          tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
+        }
+        res = platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts.clone())
           .await
           .map(format_specs);
+        if res.as_ref().map_or(false, |h| !h.trim().is_empty()) || idx == 2 {
+          break;
+        }
       }
       let base_key = base_account_key(key);
       if let Ok(ref header) = res {
@@ -40,10 +43,17 @@ impl SessionManager {
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
         if let Some((cached, ts)) = cache.get(&base_key) {
-          if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
+          if now.saturating_sub(*ts) < 900_000 && !cached.trim().is_empty() {
             return Ok(cached.clone());
           }
         }
+      }
+      if let Err(ref err) = res {
+        crate::observability::log_event(
+          "WARN",
+          "cookie",
+          &format!("read_multi_host_cookie_header({}): {err}", key.provider_id.as_str()),
+        );
       }
       return res;
     }
@@ -1478,7 +1488,7 @@ impl SessionManager {
       .group_cue_watchers
       .lock()
       .ok()
-      .is_some_and(|w| w.contains_key(&uuid))
+      .is_some_and(|w| w.keys().any(|(u, _)| u == &uuid))
     {
       return;
     }
@@ -1652,7 +1662,7 @@ impl SessionManager {
       provider_id: ProviderId::cue(),
       uuid: uuid.clone(),
     };
-    let proxy_url = {
+    let (proxy_url, was_authenticated, auth_updated_at_ms) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -1660,7 +1670,11 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         .ok_or_else(|| "未找到对应的 Cue 账号".to_string())?;
-      Self::resolve_account_effective_proxy(&locked.store, acc)?
+      (
+        Self::resolve_account_effective_proxy(&locked.store, acc)?,
+        acc.auth_state == AuthState::Authenticated,
+        acc.auth_updated_at_ms,
+      )
     };
     let cookie_header = match self.read_cue_cookie_header_for_key(app, &key).await {
       Ok(hdr) => hdr,
@@ -1669,6 +1683,14 @@ impl SessionManager {
     if cookie_header.trim().is_empty()
       || crate::protocol_cue::extract_cue_token(&cookie_header).is_none()
     {
+      if was_authenticated || now_ms().saturating_sub(auth_updated_at_ms) <= 120_000 {
+        let mut locked = self.inner.lock().await;
+        locked.notice = Some("暂未读取到最新登录 Cookie，请稍后重试".to_string());
+        let snap = Self::snapshot_from_locked(&locked);
+        drop(locked);
+        self.emit_snapshot(app, &snap);
+        return Ok(snap);
+      }
       self.apply_logged_out_state(app, key, 0).await;
       return Ok(self.get_snapshot().await);
     }
@@ -1843,7 +1865,12 @@ impl SessionManager {
         .ok_or_else(|| "未找到对应的 Cue 账号".to_string())?;
       Self::resolve_account_effective_proxy(&locked.store, acc)?
     };
-    let cookie_header = self.read_cue_cookie_header_for_key(app, &key).await.unwrap_or_default();
+    let cookie_header = self.read_cue_cookie_header_for_key(app, &key).await?;
+    if cookie_header.trim().is_empty()
+      || crate::protocol_cue::extract_cue_token(&cookie_header).is_none()
+    {
+      return Err("暂未读取到有效的 Cue 登录 Cookie，请稍后重试".to_string());
+    }
     match crate::protocol_cue::list_cue_agents(proxy_url.as_ref(), &cookie_header).await {
       crate::protocol_client::ProtocolOutcome::Ok(remote) => {
         self.apply_remote_cue_agents(app, &uuid, remote).await;

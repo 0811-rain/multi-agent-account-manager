@@ -51,7 +51,9 @@ pub fn build_fresh_protocol_http_client(
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
   let is_dynamic = proxy_url.is_some_and(crate::proxy_bridge::is_dynamic_rotating_proxy);
-  let mut builder = crate::platform::new_reqwest_client_builder()
+  let mut builder = crate::platform::new_reqwest_client_builder_with_alpn(true)
+    .http1_only()
+    .tcp_nodelay(true)
     .user_agent(CHROME_UA)
     .connect_timeout(Duration::from_secs(10))
     .timeout(Duration::from_secs(timeout_secs));
@@ -59,8 +61,8 @@ pub fn build_fresh_protocol_http_client(
     builder = builder.pool_max_idle_per_host(0);
   } else {
     builder = builder
-      .pool_idle_timeout(Duration::from_secs(30))
-      .pool_max_idle_per_host(4)
+      .pool_idle_timeout(Duration::from_secs(10))
+      .pool_max_idle_per_host(2)
       .tcp_keepalive(Duration::from_secs(30));
   }
 
@@ -76,18 +78,114 @@ pub fn build_fresh_protocol_http_client(
     .map_err(|e| format!("初始化协议 HTTP 客户端失败: {e}"))
 }
 
+pub fn build_fresh_http1_protocol_client(
+  proxy_url: Option<&url::Url>,
+  timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+  let mut builder = crate::platform::new_reqwest_client_builder_with_alpn(true)
+    .user_agent(CHROME_UA)
+    .http1_only()
+    .tcp_nodelay(true)
+    .pool_max_idle_per_host(0)
+    .connect_timeout(Duration::from_secs(12))
+    .timeout(Duration::from_secs(timeout_secs));
+  if let Some(upstream) = proxy_url {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+    let proxy = reqwest::Proxy::all(effective.as_str())
+      .map_err(|e| format!("构造协议代理失败: {e}"))?;
+    builder = builder.proxy(proxy);
+  }
+  builder
+    .build()
+    .map_err(|e| format!("初始化 HTTP/1.1 协议客户端失败: {e}"))
+}
+
+pub fn is_pre_send_connect_or_tls_chain(chain: &str, is_connect: bool) -> bool {
+  if is_connect {
+    return true;
+  }
+  let low = chain.to_ascii_lowercase();
+  [
+    "tls",
+    "ssl",
+    "handshake",
+    "proxy connect",
+    "tunnel",
+    "connection refused",
+    "dns error",
+    "certificate",
+  ]
+  .iter()
+  .any(|kw| low.contains(kw))
+}
+
+pub fn is_pre_send_connect_or_tls_error(err: &reqwest::Error) -> bool {
+  let chain = format_reqwest_error(err);
+  is_pre_send_connect_or_tls_chain(&chain, err.is_connect())
+}
+
+pub fn is_retryable_transport_or_tls_chain(chain: &str, is_connect: bool, is_timeout: bool, _is_request: bool, is_body: bool) -> bool {
+  if is_connect || is_timeout || is_body {
+    return true;
+  }
+  let low = chain.to_ascii_lowercase();
+  [
+    "tls",
+    "ssl",
+    "handshake",
+    "unexpected eof",
+    "eof",
+    "connection reset",
+    "broken pipe",
+    "http2",
+    "goaway",
+    "connection closed",
+    "channel closed",
+    "proxy connect",
+    "tunnel",
+    "connection refused",
+    "dns error",
+  ]
+  .iter()
+  .any(|kw| low.contains(kw))
+}
+
+pub fn is_retryable_transport_or_tls_error(err: &reqwest::Error) -> bool {
+  let chain = format_reqwest_error(err);
+  is_retryable_transport_or_tls_chain(
+    &chain,
+    err.is_connect(),
+    err.is_timeout(),
+    err.is_request(),
+    err.is_body(),
+  )
+}
+
 pub fn evict_protocol_http_client(proxy_url: Option<&url::Url>) {
-  let Some(upstream) = proxy_url else {
+  let Some(cache) = PROTOCOL_CLIENT_CACHE.get() else {
     return;
   };
-  let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream).ok();
-  if let Some(cache) = PROTOCOL_CLIENT_CACHE.get() {
-    if let Ok(mut guard) = cache.lock() {
-      guard.retain(|(k, _), _| {
-        k != upstream.as_str() && effective.as_ref().is_none_or(|e| k != e.as_str())
-      });
-    }
+  let Ok(mut guard) = cache.lock() else {
+    return;
+  };
+  if let Some(upstream) = proxy_url {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream).ok();
+    guard.retain(|(k, _), _| {
+      k != upstream.as_str() && effective.as_ref().is_none_or(|e| k != e.as_str())
+    });
+  } else {
+    guard.retain(|(k, _), _| !k.is_empty());
   }
+}
+
+pub fn evict_protocol_http_client_by_local_url(local_url: &str) {
+  let Some(cache) = PROTOCOL_CLIENT_CACHE.get() else {
+    return;
+  };
+  let Ok(mut guard) = cache.lock() else {
+    return;
+  };
+  guard.retain(|(k, _), _| k != local_url);
 }
 
 pub fn classify_transport_hint(chain: &str, is_timeout: bool, is_connect: bool) -> Option<&'static str> {
@@ -758,5 +856,34 @@ mod tests {
       &crate::providers::ProviderId::muse(),
       "https://vm.metaaivm.com/media/raw/workspace/a.mp4"
     ));
+  }
+
+  #[test]
+  fn detects_retryable_tls_errors_and_builds_http1_client() {
+    assert!(is_retryable_transport_or_tls_chain(
+      "error sending request: tls handshake unexpected eof",
+      false,
+      false,
+      false,
+      false,
+    ));
+    assert!(is_retryable_transport_or_tls_chain(
+      "http2 error: GOAWAY",
+      false,
+      false,
+      false,
+      false,
+    ));
+    assert!(!is_retryable_transport_or_tls_chain(
+      "HTTP 400 bad request",
+      false,
+      false,
+      false,
+      false,
+    ));
+    assert!(is_pre_send_connect_or_tls_chain("tls handshake failed", false));
+    assert!(is_pre_send_connect_or_tls_chain("", true));
+    assert!(!is_pre_send_connect_or_tls_chain("operation timed out", false));
+    assert!(build_fresh_http1_protocol_client(None, 20).is_ok());
   }
 }

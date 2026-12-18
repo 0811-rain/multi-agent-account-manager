@@ -199,8 +199,16 @@ export interface ComputerUseSettings {
   appBlocklist: string[];
   appAllowlist: string[];
   allowRemoteControl?: boolean;
+  serializeShellAndFile?: boolean;
   localBrainAgentId?: string | null;
   localBrainAgentKeys?: string[];
+}
+
+export interface DesktopQueueStatus {
+  busy: boolean;
+  activeTool: string | null;
+  activeCaller: string | null;
+  waitingCount: number;
 }
 
 export interface RemoteHostPresence {
@@ -310,6 +318,7 @@ export interface LocalGatewayPoolTestResult {
 export interface AppSettings {
   minimizeToTray: boolean;
   preventSleep?: boolean;
+  telemetryEnabled?: boolean;
   globalShortcut: string;
   autoApprove: boolean;
   isolateSameProxyKeepAlive: boolean;
@@ -779,6 +788,7 @@ export interface AccountPageError {
 }
 
 export interface ManagerSnapshot {
+  stateVersion?: number;
   platform: string;
   providers: ProviderInfo[];
   accounts: AccountRecord[];
@@ -964,4 +974,24 @@ export interface CommunityQrInfo {
   githubUrl: string;
   updatedAt: string | null;
   source: string;
+}
+
+export interface DiagnosticPreview {
+  reportServerConfigured: boolean;
+  platform: string;
+  appVersion: string;
+  osInfo: string;
+  logLines: number;
+  byteSize: number;
+  meta: Record<string, unknown>;
+  logsPreview: string;
+}
+
+export interface DiagnosticSubmitResult {
+  reportId: string | null;
+  uploaded: boolean;
+  savedLocalPath: string | null;
+  logLines: number;
+  byteSize: number;
+  message: string;
 }

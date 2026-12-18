@@ -194,7 +194,7 @@ impl SessionManager {
       );
     }
 
-    let _muse_turn = self.lock_muse_turn(target_key).await;
+    let _channel_guard = self.acquire_account_protocol_channel(target_key).await;
     let initial_outcome = if target_key.provider_id.is_hark() {
       crate::protocol_hark::send_and_poll_reply(
         proxy_url.as_ref(),
@@ -334,30 +334,41 @@ impl SessionManager {
       let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
       let parsed_uuid = Uuid::parse_str(&key.uuid).map_err(|_| "无效的账号 UUID".to_string())?;
       let _guard = self.protocol_cookie_read_lock.lock().await;
-      let mut res = platform::read_macos_cookies_for_url(app, parsed_uuid, url.clone())
-        .await
-        .map(|(header, _)| header);
-      if res.as_ref().map_or(true, |h| h.trim().is_empty()) {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        res = platform::read_macos_cookies_for_url(app, parsed_uuid, url)
+      let mut res = Err("uninitialized".to_string());
+      for (idx, delay_ms) in [0u64, 250, 500].iter().enumerate() {
+        if *delay_ms > 0 {
+          tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
+        }
+        res = platform::read_macos_cookies_for_url(app, parsed_uuid, url.clone())
           .await
           .map(|(header, _)| header);
+        if res.as_ref().map_or(false, |h| !h.trim().is_empty()) || idx == 2 {
+          break;
+        }
       }
+      let base_key = base_account_key(key);
       if let Ok(ref header) = res {
         if !header.trim().is_empty() {
           if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
-            cache.insert(key.clone(), (header.clone(), now_ms()));
+            cache.insert(base_key, (header.clone(), now_ms()));
           }
           return Ok(header.clone());
         }
       }
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
-        if let Some((cached, ts)) = cache.get(key) {
-          if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
+        if let Some((cached, ts)) = cache.get(&base_key) {
+          if now.saturating_sub(*ts) < 900_000 && !cached.trim().is_empty() {
             return Ok(cached.clone());
           }
         }
+      }
+      if let Err(ref err) = res {
+        crate::observability::log_event(
+          "WARN",
+          "cookie",
+          &format!("read_protocol_cookie({}): {err}", key.provider_id.as_str()),
+        );
       }
       return res;
     }
@@ -550,7 +561,7 @@ impl SessionManager {
     key: AccountKey,
     emit_notice: bool,
   ) -> Result<ManagerSnapshot, String> {
-    let (proxy_url, profile_dir, bound_thread_url) = {
+    let (proxy_url, profile_dir, bound_thread_url, was_authenticated, auth_updated_at_ms) = {
       let locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -572,6 +583,8 @@ impl SessionManager {
         Self::resolve_account_effective_proxy(&locked.store, &acc)?,
         locked.app_data_dir.join("profiles").join(&key.uuid),
         bound_thread_url,
+        acc.auth_state == AuthState::Authenticated,
+        acc.auth_updated_at_ms,
       )
     };
     let cookie_header = match self.read_protocol_cookie_header_for_key(app, &key).await {
@@ -587,6 +600,22 @@ impl SessionManager {
         return Ok(snap);
       }
     };
+    if cookie_header.trim().is_empty()
+      && (was_authenticated || now_ms().saturating_sub(auth_updated_at_ms) <= 120_000)
+    {
+      let allow_dot_oauth =
+        key.provider_id.is_dot() && crate::protocol_dot::has_oauth_credentials(&profile_dir);
+      if !allow_dot_oauth {
+        let mut locked = self.inner.lock().await;
+        if emit_notice {
+          locked.notice = Some("暂未读取到最新登录 Cookie，请稍后重试".to_string());
+        }
+        let snap = Self::snapshot_from_locked(&locked);
+        drop(locked);
+        self.emit_snapshot(app, &snap);
+        return Ok(snap);
+      }
+    }
 
     if key.provider_id.is_hark() {
       match crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
@@ -1704,6 +1733,8 @@ impl SessionManager {
       self.cancel_dot_watchers_for_account(&key.uuid);
     }
     self.emit_snapshot(app, &snap);
+    crate::observability::record_feature("chat.direct.send");
+    crate::observability::record_feature(&format!("provider.{}", key.provider_id.as_str()));
     if remote_target_device_id.is_none() {
       self.dispatch_direct_turn_with_brain_targets(
         app,
@@ -1976,7 +2007,7 @@ impl SessionManager {
       prompt_to_send
     };
 
-    let _muse_turn = mgr.lock_muse_turn(target_key).await;
+    let _channel_guard = mgr.acquire_account_protocol_channel(target_key).await;
     let initial_outcome = if target_key.provider_id.is_hark() {
       crate::protocol_hark::send_and_poll_reply(
         proxy_url.as_ref(),
@@ -2505,6 +2536,11 @@ impl SessionManager {
                 .await;
             }
             crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+              crate::observability::log_event(
+                "WARN",
+                "protocol",
+                &format!("direct {} FallbackWebView: {msg}", key.provider_id.as_str()),
+              );
               mgr
                 .update_direct_reply(
                   &app_handle,
@@ -2755,7 +2791,7 @@ impl SessionManager {
       let outcome_opt = tokio::select! {
         _ = &mut cancel_rx => None,
         res = async {
-          let _muse_turn = mgr.lock_muse_turn(&key).await;
+          let _channel_guard = mgr.acquire_account_protocol_channel(&key).await;
           let initial_outcome = if key.provider_id.is_hark() {
             let hark_prompt = context_prompt.as_deref().unwrap_or(&content);
             crate::protocol_hark::send_and_poll_reply(
@@ -2788,11 +2824,13 @@ impl SessionManager {
               locked.xiaodou_pending_clear.remove(&key)
             };
             let xd_prompt = context_prompt.as_deref().unwrap_or(&content);
-            crate::protocol_xiaodou::send_and_stream_reply(
+            crate::protocol_xiaodou::send_and_stream_reply_in_channel(
               proxy_url.as_ref(),
               &cookie_header,
               xd_prompt,
               clear_ctx,
+              bound_thread_url.as_deref(),
+              false,
               Some(prog_tx.clone()),
               None,
             )
@@ -3515,6 +3553,8 @@ impl SessionManager {
       self.cancel_dot_watchers_for_account(&key.uuid);
     }
     self.emit_snapshot(app, &snap);
+    crate::observability::record_feature("chat.direct.send");
+    crate::observability::record_feature(&format!("provider.{}", key.provider_id.as_str()));
     if remote_target_device_id.is_none() {
       self.dispatch_direct_turn_with_brain_targets(
         app,
@@ -3846,7 +3886,7 @@ impl SessionManager {
       let outcome_opt = tokio::select! {
         _ = &mut cancel_rx => None,
         res = async {
-          let _muse_turn = mgr.lock_muse_turn(&key).await;
+          let _channel_guard = mgr.acquire_account_protocol_channel(&key).await;
           let initial_outcome = if key.provider_id.is_hark() {
             let cid = approval
               .conversation_id

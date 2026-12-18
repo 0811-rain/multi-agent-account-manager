@@ -394,11 +394,13 @@ impl SessionManager {
         },
       }
     } else if member_key.provider_id.is_xiaodou() {
-      crate::protocol_xiaodou::send_and_stream_reply(
+      crate::protocol_xiaodou::send_and_stream_reply_in_channel(
         proxy_url.as_ref(),
         &cookie_header,
         &prompt,
         false,
+        bound_thread_url.as_deref(),
+        true,
         Some(prog_tx.clone()),
         Some(&checkpoint),
       )
@@ -626,6 +628,11 @@ impl SessionManager {
           "[protocol] {:?} {} -> NeedsAuth: {}",
           member_key.provider_id, member_key.uuid, reason
         );
+        crate::observability::log_event(
+          "WARN",
+          "group",
+          &format!("member {} NeedsAuth: {reason}", member_key.provider_id.as_str()),
+        );
         self
           .update_group_message_state(
             app,
@@ -672,6 +679,11 @@ impl SessionManager {
         eprintln!(
           "[protocol] {:?} {} -> FallbackWebView: {}",
           member_key.provider_id, member_key.uuid, reason
+        );
+        crate::observability::log_event(
+          "WARN",
+          "group",
+          &format!("member {} FallbackWebView: {reason}", member_key.provider_id.as_str()),
         );
         let (mut submission_unconfirmed, dot_receipt_has_id) = {
           let locked = self.inner.lock().await;
@@ -3656,13 +3668,16 @@ impl SessionManager {
 
       if let Some((snapshot, jobs)) = worker_jobs {
         self.emit_snapshot(&app, &snapshot);
-        let worker_futs = jobs.into_iter().map(|(member, msg_id, instruction)| {
+        let worker_futs = jobs.into_iter().enumerate().map(|(idx, (member, msg_id, instruction))| {
           let manager = &self;
           let app = &app;
           let group_id = &group_id;
           let user_msg_id = &user_msg_id;
           let prompt = &raw_user_content;
         async move {
+          if idx > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 150)).await;
+          }
           manager
             .run_group_member_turn_with_failover(
               app, group_id, &member, &msg_id, user_msg_id, prompt,

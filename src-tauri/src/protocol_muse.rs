@@ -1,7 +1,7 @@
 use crate::protocol_client::{
-  build_fresh_protocol_http_client, build_protocol_http_client, classify_media_kind,
-  evict_protocol_http_client, fetch_media_as_data_url, format_reqwest_error,
-  DirectUploadAttachment, ProtocolOutcome, ProtocolReply, SubmissionCheckpoint,
+  build_protocol_http_client, classify_media_kind, evict_protocol_http_client,
+  fetch_media_as_data_url, format_reqwest_error, DirectUploadAttachment, ProtocolOutcome,
+  ProtocolReply, SubmissionCheckpoint,
 };
 use crate::storage::{
   DirectApprovalOption, DirectApprovalRequest, GroupMediaAttachment, QuotaDetail,
@@ -713,10 +713,10 @@ async fn post_muse_json_with_retry(
     .await
   {
     Ok(resp) => Ok(resp),
-    Err(first_err) => {
+    Err(first_err) if crate::protocol_client::is_retryable_transport_or_tls_error(&first_err) => {
       evict_protocol_http_client(proxy_url);
       tokio::time::sleep(Duration::from_millis(250)).await;
-      let retry_client = match build_fresh_protocol_http_client(proxy_url, timeout_secs) {
+      let retry_client = match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, timeout_secs) {
         Ok(c) => c,
         Err(_) => return Err(format_reqwest_error(&first_err)),
       };
@@ -729,6 +729,7 @@ async fn post_muse_json_with_retry(
         .await
         .map_err(|retry_err| format_reqwest_error(&retry_err))
     }
+    Err(err) => Err(format_reqwest_error(&err)),
   }
 }
 
@@ -751,13 +752,17 @@ pub async fn fetch_gateway_creds(
       break 'wake_loop;
     }
     if round % 3 == 0 {
-      let _ = client
-        .post(format!("{MUSE_ORIGIN}/api/hatch/vm/wake"))
-        .headers(muse_headers(cookie_header))
-        .timeout(Duration::from_secs(rem_secs.min(4)))
-        .json(&serde_json::json!({ "retry_count": round }))
-        .send()
-        .await;
+      let wake_url = format!("{MUSE_ORIGIN}/api/hatch/vm/wake");
+      let wake_body = serde_json::json!({ "retry_count": round });
+      let _ = post_muse_json_with_retry(
+        client,
+        proxy_url,
+        &wake_url,
+        cookie_header,
+        &wake_body,
+        rem_secs.min(4),
+      )
+      .await;
     }
 
     for vm_type in ["standard", "hatch_vm"] {
@@ -870,12 +875,17 @@ pub async fn fetch_gateway_creds(
     .and_then(|s| s.as_str())
     .map(ToString::to_string);
   if notary_token.is_none() {
-    if let Ok(nr) = client
-      .post(format!("{MUSE_ORIGIN}/api/hatch/noise-notary-token"))
-      .headers(muse_headers(cookie_header))
-      .json(&serde_json::json!({ "vmName": vm_name }))
-      .send()
-      .await
+    let notary_url = format!("{MUSE_ORIGIN}/api/hatch/noise-notary-token");
+    let notary_body = serde_json::json!({ "vmName": vm_name });
+    if let Ok(nr) = post_muse_json_with_retry(
+      client,
+      proxy_url,
+      &notary_url,
+      cookie_header,
+      &notary_body,
+      15,
+    )
+    .await
     {
       if let Ok(nv) = nr.json::<Value>().await {
         notary_token = nv
@@ -4186,7 +4196,7 @@ async fn try_recover_muse_reply_from_history(
   cookie_header: &str,
   state: &mut MuseStreamState,
 ) {
-  if state.sent_node_id.trim().is_empty() || !state.reply_text.trim().is_empty() {
+  if state.sent_node_id.trim().is_empty() {
     return;
   }
   let hist_path = muse_history_path(state.session_id.as_deref());
@@ -4208,22 +4218,26 @@ async fn try_recover_muse_reply_from_history(
   if let Ok((st, hist_val)) = hist_res {
     if (200..300).contains(&st) {
       let recovered = extract_current_turn_history_reply_text(&hist_val, &state.sent_node_id);
-      if !recovered.trim().is_empty() {
+      let rec_trim = recovered.trim();
+      let cur_trim = state.reply_text.trim();
+      if !rec_trim.is_empty()
+        && (cur_trim.is_empty()
+          || (rec_trim.chars().count() > cur_trim.chars().count()
+            && (rec_trim.contains(cur_trim) || !state.saw_message_done)))
+      {
         state.reply_text = recovered;
         eprintln!(
           "[muse-stream] recovered reply from /chat/history len={}",
           state.reply_text.len()
         );
       }
-      if state.media.is_empty() {
-        let hist_cands = extract_current_turn_history_media_candidates(
-          &hist_val,
-          &state.sent_node_id,
-          &state.seen_message_ids,
-        );
-        if !hist_cands.is_empty() {
-          resolve_muse_media_candidates(conn, proxy_url, cookie_header, hist_cands, state).await;
-        }
+      let hist_cands = extract_current_turn_history_media_candidates(
+        &hist_val,
+        &state.sent_node_id,
+        &state.seen_message_ids,
+      );
+      if !hist_cands.is_empty() {
+        resolve_muse_media_candidates(conn, proxy_url, cookie_header, hist_cands, state).await;
       }
     }
   }
@@ -5771,6 +5785,27 @@ async fn stream_muse_reply_core(
             }
             continue;
           }
+        } else if tokio::time::Instant::now() < hard_deadline && fatal_reconnects < 3 {
+          fatal_reconnects += 1;
+          if reconnect_and_resubscribe_muse(
+            conn,
+            proxy_url,
+            cookie_header,
+            state.session_id.as_deref(),
+          )
+          .await
+          {
+            if !state.sent_node_id.trim().is_empty() {
+              try_recover_muse_reply_from_history(conn, proxy_url, cookie_header, &mut state).await;
+            }
+            if muse_state_has_output(&state) && state.saw_message_done {
+              state.settle_deadline =
+                Some(tokio::time::Instant::now() + Duration::from_millis(800));
+            }
+            idle_deadline =
+              (tokio::time::Instant::now() + Duration::from_secs(45)).min(hard_deadline);
+            continue;
+          }
         }
         break;
       }
@@ -5820,7 +5855,12 @@ async fn stream_muse_reply_core(
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            let settle_ms = if state.media.is_empty() && state.reply_text.trim().chars().count() <= 100 {
+              5000
+            } else {
+              2500
+            };
+            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(settle_ms));
           }
         }
         conn.push_sub_bytes(&body);
@@ -5868,7 +5908,12 @@ async fn stream_muse_reply_core(
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            let settle_ms = if state.media.is_empty() && state.reply_text.trim().chars().count() <= 100 {
+              5000
+            } else {
+              2500
+            };
+            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(settle_ms));
           }
         }
         conn.push_sub_bytes(&data);
@@ -5897,7 +5942,12 @@ async fn stream_muse_reply_core(
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            let settle_ms = if state.media.is_empty() && state.reply_text.trim().chars().count() <= 100 {
+              5000
+            } else {
+              2500
+            };
+            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(settle_ms));
           }
         }
       }
@@ -5964,12 +6014,26 @@ async fn stream_muse_reply_core(
     .await;
   }
 
-  if state.reply_text.trim().is_empty()
+  if ((state.reply_text.trim().is_empty()
     && state.media.is_empty()
-    && state.captured_candidates.is_empty()
+    && state.captured_candidates.is_empty())
+    || fatal_reconnects > 0
+    || !state.saw_message_done)
     && !state.sent_node_id.trim().is_empty()
   {
     try_recover_muse_reply_from_history(conn, proxy_url, cookie_header, &mut state).await;
+    if !muse_state_has_output(&state)
+      && fatal_reconnects > 0
+      && reconnect_and_resubscribe_muse(
+        conn,
+        proxy_url,
+        cookie_header,
+        state.session_id.as_deref(),
+      )
+      .await
+    {
+      try_recover_muse_reply_from_history(conn, proxy_url, cookie_header, &mut state).await;
+    }
   }
 
   if muse_state_has_output(&state) {
@@ -6587,6 +6651,7 @@ async fn send_on_connected_muse(
   {
     return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
   }
+  conn.await_subscribe_ack(Duration::from_millis(1200)).await;
 
   let mut items = if attachments.is_empty() {
     Vec::new()
@@ -6692,6 +6757,7 @@ pub async fn resolve_approval_and_resume_in_session(
   {
     return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
   }
+  conn.await_subscribe_ack(Duration::from_millis(1200)).await;
   conn.await_subscribe_ack(Duration::from_secs(2)).await;
 
   let mut used_decision = decision.to_string();

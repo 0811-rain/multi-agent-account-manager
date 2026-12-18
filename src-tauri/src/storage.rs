@@ -465,6 +465,8 @@ pub struct ComputerUseSettings {
   pub app_allowlist: Vec<String>,
   #[serde(default)]
   pub allow_remote_control: bool,
+  #[serde(default)]
+  pub serialize_shell_and_file: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub local_brain_agent_id: Option<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -480,6 +482,7 @@ impl Default for ComputerUseSettings {
       app_blocklist: default_computer_use_blocklist(),
       app_allowlist: Vec::new(),
       allow_remote_control: false,
+      serialize_shell_and_file: false,
       local_brain_agent_id: None,
       local_brain_agent_keys: Vec::new(),
     }
@@ -738,6 +741,8 @@ pub struct AppSettings {
   pub minimize_to_tray: bool,
   #[serde(default)]
   pub prevent_sleep: bool,
+  #[serde(default = "default_true")]
+  pub telemetry_enabled: bool,
   #[serde(default = "default_global_shortcut")]
   pub global_shortcut: String,
   #[serde(default = "default_ui_zoom_percent")]
@@ -805,6 +810,7 @@ impl Default for AppSettings {
     Self {
       minimize_to_tray: true,
       prevent_sleep: false,
+      telemetry_enabled: true,
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
@@ -2234,6 +2240,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .and_then(|v| v.as_bool())
     {
       settings.prevent_sleep = prevent_sleep;
+    }
+    if let Some(telemetry_enabled) = settings_obj
+      .get("telemetryEnabled")
+      .or_else(|| settings_obj.get("telemetry_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.telemetry_enabled = telemetry_enabled;
     }
     if let Some(shortcut) = settings_obj
       .get("globalShortcut")

@@ -1135,7 +1135,7 @@ impl SessionManager {
   ) -> Option<(String, Vec<crate::protocol_client::DirectUploadAttachment>, bool)> {
     use base64::Engine as _;
     use crate::desktop_tools::{
-      classify_tool_risk, execute_desktop_tool, get_chat_desktop_session_allows,
+      classify_tool_risk, get_chat_desktop_session_allows,
       is_emergency_stopped, next_chat_desktop_step, parse_desktop_action_blocks,
       register_approval_waiter, set_chat_desktop_session_allow, summarize_tool_call,
       DesktopControlProgress, DesktopToolRisk,
@@ -1513,7 +1513,14 @@ impl SessionManager {
             }
           }
         }
-        None => match execute_desktop_tool(&act.tool, &act.args, &cu_settings).await {
+        None => match crate::desktop_tools::execute_desktop_tool_with_caller(
+          &act.tool,
+          &act.args,
+          &cu_settings,
+          Some("网页/单聊助手"),
+        )
+        .await
+        {
           Ok(out) => {
             let clipped: String = out.text.chars().take(6000).collect();
             result_blocks.push(format!("[工具 {} · {summary}]\n{clipped}", act.tool));
@@ -1819,7 +1826,7 @@ impl SessionManager {
     approved_by_user: bool,
   ) {
     use crate::desktop_tools::{
-      classify_tool_risk, execute_desktop_tool, is_emergency_stopped,
+      classify_tool_risk, is_emergency_stopped,
       parse_desktop_action_json, summarize_tool_call, DesktopControlProgress, DesktopToolRisk,
     };
     use crate::storage::ComputerUseApprovalMode;
@@ -1968,7 +1975,14 @@ impl SessionManager {
                   continue;
                 }
                 last_host = "本机".to_string();
-                match execute_desktop_tool(&act.tool, &act.args, &cu_settings).await {
+                match crate::desktop_tools::execute_desktop_tool_with_caller(
+                  &act.tool,
+                  &act.args,
+                  &cu_settings,
+                  Some("单聊/直连助手"),
+                )
+                .await
+                {
                   Ok(out) => {
                     let clipped: String = out.text.chars().take(6000).collect();
                     parts.push(format!("[工具 {} · {summary}]\n{clipped}", act.tool));
@@ -2921,6 +2935,7 @@ impl SessionManager {
     app: &AppHandle,
     minimize_to_tray: bool,
     prevent_sleep: Option<bool>,
+    telemetry_enabled: Option<bool>,
     raw_shortcut: &str,
     auto_approve: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
@@ -3015,6 +3030,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.clone();
       let next_prevent_sleep = prevent_sleep.unwrap_or(previous.prevent_sleep);
+      let next_telemetry_enabled = telemetry_enabled.unwrap_or(previous.telemetry_enabled);
       let next_isolate = isolate_same_proxy_keep_alive.unwrap_or(previous.isolate_same_proxy_keep_alive);
       let next_max_warm = max_warm_desktop_views
         .map(normalize_max_warm_desktop_views)
@@ -3084,6 +3100,7 @@ impl SessionManager {
       }
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.prevent_sleep = next_prevent_sleep;
+      locked.store.settings.telemetry_enabled = next_telemetry_enabled;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
@@ -3145,6 +3162,7 @@ impl SessionManager {
       self.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
       #[cfg(desktop)]
       crate::platform::set_prevent_sleep(next_prevent_sleep);
+      crate::observability::set_telemetry_enabled(next_telemetry_enabled);
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
       self.ui_zoom_percent.store(next_ui_zoom, Ordering::SeqCst);
       locked.global_shortcut_active = global_shortcut_active;

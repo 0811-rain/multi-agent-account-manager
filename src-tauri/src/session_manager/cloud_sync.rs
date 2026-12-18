@@ -1951,6 +1951,7 @@ impl SessionManager {
     let size_bytes = encrypted.len();
     let (remote_url, resolved_gist_id) =
       crate::sync_bundle::upload_cloud_sync_bundle(app, &cfg, encrypted).await?;
+    crate::observability::record_feature("sync.push");
     self
       .last_pushed_mutation_version
       .store(ver, Ordering::SeqCst);
@@ -1986,6 +1987,7 @@ impl SessionManager {
     let _guard = self.webdav_sync_lock.lock().await;
     let encrypted = crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await?;
     let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase)?;
+    crate::observability::record_feature("sync.pull");
     let exported_at = payload.exported_at_ms;
     let _ = self
       .persist_cloud_sync_config(
@@ -4200,7 +4202,7 @@ impl SessionManager {
       locked.persist_or_notify(MessageWrites::Unchanged);
     }
 
-    let (clean_url, auth) = crate::self_hosted_sync::auth_register_or_login(
+    let (clean_url, auth) = match crate::self_hosted_sync::auth_register_or_login(
       app,
       &resolved_url,
       &username,
@@ -4209,7 +4211,23 @@ impl SessionManager {
       Some(&local_dev_id),
       is_register,
     )
-    .await?;
+    .await
+    {
+      Ok(v) => v,
+      Err(err) => {
+        crate::observability::log_event(
+          "WARN",
+          "auth",
+          &format!("account_auth(register={is_register}) failed: {err}"),
+        );
+        return Err(err);
+      }
+    };
+    crate::observability::record_feature(if is_register {
+      "account.register"
+    } else {
+      "account.login"
+    });
 
     let (rt_cfg, should_pull) = {
       let mut locked = self.inner.lock().await;

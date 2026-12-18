@@ -263,21 +263,20 @@ async fn backend_api_json(
   let resp = match send_with(client).await {
     Ok(r) => r,
     Err(first_err) => {
-      let is_transport = first_err.is_connect()
-        || first_err.is_request()
-        || first_err.is_timeout()
-        || first_err.is_body();
+      let is_transport = crate::protocol_client::is_retryable_transport_or_tls_error(&first_err);
       let is_message_send = method == reqwest::Method::POST
         && path.starts_with("/messaging/rooms/") && path.ends_with("/messages");
       if is_transport {
         crate::protocol_client::evict_protocol_http_client(proxy_url);
       }
-      let safe_retry = !is_message_send
-        || first_err.is_connect()
-        || body.as_ref().and_then(|b| b.get("idempotency_token")).is_some();
+      let safe_retry = if is_message_send && body.as_ref().and_then(|b| b.get("idempotency_token")).is_none() {
+        crate::protocol_client::is_pre_send_connect_or_tls_error(&first_err)
+      } else {
+        true
+      };
       if is_transport && safe_retry {
         if let Ok(fresh_cli) =
-          crate::protocol_client::build_fresh_protocol_http_client(proxy_url, 30)
+          crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 30)
         {
           match send_with(&fresh_cli).await {
             Ok(r) => r,
@@ -2026,11 +2025,11 @@ async fn send_and_receive_via_messaging_room(
       settled_polls = settled_polls.saturating_add(1);
       let required_polls: u8 = if await_media {
         3
-      } else if studio_multi_msg_grace
+      } else if (studio_multi_msg_grace || group_checkpoint.is_some())
         && last_msg_count <= 1
         && last_pushed.chars().count() <= 80
       {
-        12
+        if studio_multi_msg_grace { 12 } else { 8 }
       } else {
         2
       };
@@ -2584,16 +2583,28 @@ pub async fn refresh_oauth_token(
       ("client_id", DOT_OAUTH_CLIENT_ID),
     ])
     .finish();
-  let resp = client
-    .post(format!("{DOT_OAUTH_ISSUER}/oauth/token"))
-    .header(
-      reqwest::header::CONTENT_TYPE,
-      "application/x-www-form-urlencoded",
-    )
-    .body(form_body)
-    .send()
-    .await
-    .map_err(|e| format!("刷新 OpenAI Token 失败: {e}"))?;
+  let send_token = |cli: &reqwest::Client| {
+    cli
+      .post(format!("{DOT_OAUTH_ISSUER}/oauth/token"))
+      .header(
+        reqwest::header::CONTENT_TYPE,
+        "application/x-www-form-urlencoded",
+      )
+      .body(form_body.clone())
+      .send()
+  };
+  let resp = match send_token(&client).await {
+    Ok(r) => r,
+    Err(first_err) if crate::protocol_client::is_retryable_transport_or_tls_error(&first_err) => {
+      crate::protocol_client::evict_protocol_http_client(proxy_url);
+      let fresh = crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 30)
+        .map_err(|_| format!("刷新 OpenAI Token 失败: {}", crate::protocol_client::format_reqwest_error(&first_err)))?;
+      send_token(&fresh)
+        .await
+        .map_err(|e| format!("刷新 OpenAI Token 失败: {}", crate::protocol_client::format_reqwest_error(&e)))?
+    }
+    Err(e) => return Err(format!("刷新 OpenAI Token 失败: {}", crate::protocol_client::format_reqwest_error(&e))),
+  };
   let status = resp.status();
   let body = resp.text().await.unwrap_or_default();
   parse_token_endpoint_response(status, &body, existing)
@@ -3055,9 +3066,9 @@ pub async fn fetch_dot_quota(proxy_url: Option<&Url>, session: &DotSessionInfo) 
     .await
   {
     Ok(r) => r,
-    Err(err) if err.is_connect() || err.is_request() || err.is_timeout() || err.is_body() => {
+    Err(err) if crate::protocol_client::is_retryable_transport_or_tls_error(&err) => {
       crate::protocol_client::evict_protocol_http_client(proxy_url);
-      let Ok(fresh_cli) = crate::protocol_client::build_fresh_protocol_http_client(proxy_url, 20)
+      let Ok(fresh_cli) = crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 20)
       else {
         return fallback();
       };
@@ -3104,17 +3115,43 @@ pub async fn fetch_session_info(
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
-  let resp = match client
-    .get(DOT_SESSION_URL)
-    .header(reqwest::header::COOKIE, cookie_header)
-    .header(reqwest::header::ACCEPT, "application/json")
-    .header(reqwest::header::REFERER, "https://chatgpt.com/dots")
-    .header(reqwest::header::ORIGIN, DOT_WEB_ORIGIN)
-    .send()
-    .await
-  {
+  let send_session = |cli: &reqwest::Client| {
+    cli
+      .get(DOT_SESSION_URL)
+      .header(reqwest::header::COOKIE, cookie_header)
+      .header(reqwest::header::ACCEPT, "application/json")
+      .header(reqwest::header::REFERER, "https://chatgpt.com/dots")
+      .header(reqwest::header::ORIGIN, DOT_WEB_ORIGIN)
+      .send()
+  };
+  let resp = match send_session(&client).await {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("请求 ChatGPT 会话失败: {e}")),
+    Err(first_err) if crate::protocol_client::is_retryable_transport_or_tls_error(&first_err) => {
+      crate::protocol_client::evict_protocol_http_client(proxy_url);
+      match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 20) {
+        Ok(fresh) => match send_session(&fresh).await {
+          Ok(r) => r,
+          Err(e) => {
+            return ProtocolOutcome::FallbackWebView(format!(
+              "请求 ChatGPT 会话失败: {}",
+              crate::protocol_client::format_reqwest_error(&e)
+            ));
+          }
+        },
+        Err(_) => {
+          return ProtocolOutcome::FallbackWebView(format!(
+            "请求 ChatGPT 会话失败: {}",
+            crate::protocol_client::format_reqwest_error(&first_err)
+          ));
+        }
+      }
+    }
+    Err(e) => {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "请求 ChatGPT 会话失败: {}",
+        crate::protocol_client::format_reqwest_error(&e)
+      ));
+    }
   };
 
   let status = resp.status();
@@ -3269,6 +3306,7 @@ fn map_asb_error<T>(status_code: u16, body: &Value, raw_text: &str) -> ProtocolO
 
 async fn asb_unary_rpc(
   client: &reqwest::Client,
+  proxy_url: Option<&Url>,
   session: &DotSessionInfo,
   method: &str,
   request: Value,
@@ -3277,15 +3315,47 @@ async fn asb_unary_rpc(
     "method": format!("{DOT_THREAD_SERVICE}/{method}"),
     "request": request,
   });
-  let resp = match client
-    .post(DOT_ASB_GRPC_URL)
-    .headers(build_asb_headers(session, "application/json"))
-    .json(&payload)
-    .send()
-    .await
-  {
+  let send_rpc = |cli: &reqwest::Client| {
+    cli
+      .post(DOT_ASB_GRPC_URL)
+      .headers(build_asb_headers(session, "application/json"))
+      .json(&payload)
+      .send()
+  };
+  let is_idempotent = method != "AddUserMessage";
+  let resp = match send_rpc(client).await {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Dot {method} 请求失败: {e}")),
+    Err(first_err) => {
+      let should_retry = if is_idempotent {
+        crate::protocol_client::is_retryable_transport_or_tls_error(&first_err)
+      } else {
+        crate::protocol_client::is_pre_send_connect_or_tls_error(&first_err)
+      };
+      if !should_retry {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "Dot {method} 请求失败: {}",
+          crate::protocol_client::format_reqwest_error(&first_err)
+        ));
+      }
+      crate::protocol_client::evict_protocol_http_client(proxy_url);
+      match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 30) {
+        Ok(fresh) => match send_rpc(&fresh).await {
+          Ok(r) => r,
+          Err(e) => {
+            return ProtocolOutcome::FallbackWebView(format!(
+              "Dot {method} 请求失败: {}",
+              crate::protocol_client::format_reqwest_error(&e)
+            ));
+          }
+        },
+        Err(_) => {
+          return ProtocolOutcome::FallbackWebView(format!(
+            "Dot {method} 请求失败: {}",
+            crate::protocol_client::format_reqwest_error(&first_err)
+          ));
+        }
+      }
+    }
   };
   let status = resp.status();
   let ctype = resp
@@ -3332,10 +3402,12 @@ pub fn pick_aeon_thread_from_list(val: &Value) -> Option<String> {
 
 async fn resolve_aeon_thread_via_asb(
   client: &reqwest::Client,
+  proxy_url: Option<&Url>,
   session: &DotSessionInfo,
 ) -> ProtocolOutcome<(String, String)> {
   let list_res = asb_unary_rpc(
     client,
+    proxy_url,
     session,
     "ListThreads",
     serde_json::json!({ "limit": 20, "archived": false }),
@@ -3354,6 +3426,7 @@ async fn resolve_aeon_thread_via_asb(
 
   let start_res = asb_unary_rpc(
     client,
+    proxy_url,
     session,
     "StartCanonicalAeonThread",
     serde_json::json!({ "threadSource": "aeon" }),
@@ -3599,6 +3672,7 @@ pub async fn fetch_thread_messages(
   };
   let resp = match asb_unary_rpc(
     &client,
+    proxy_url,
     &session,
     "ReadThread",
     serde_json::json!({ "threadId": tid, "includeTurns": true }),
@@ -3631,6 +3705,7 @@ pub fn assemble_asb_turn_text(completed: &[String], current_delta: &str) -> Stri
 
 async fn send_and_stream_via_asb(
   client: &reqwest::Client,
+  proxy_url: Option<&Url>,
   session: &DotSessionInfo,
   thread_id: &str,
   canonical_url: &str,
@@ -3642,15 +3717,41 @@ async fn send_and_stream_via_asb(
     "method": format!("{DOT_THREAD_SERVICE}/Attach"),
     "request": { "threadId": thread_id },
   });
-  let mut attach_resp = match client
-    .post(DOT_ASB_GRPC_URL)
-    .headers(build_asb_headers(session, "application/x-ndjson"))
-    .json(&attach_payload)
-    .send()
-    .await
-  {
+  let send_attach = |cli: &reqwest::Client| {
+    cli
+      .post(DOT_ASB_GRPC_URL)
+      .headers(build_asb_headers(session, "application/x-ndjson"))
+      .json(&attach_payload)
+      .send()
+  };
+  let mut attach_resp = match send_attach(client).await {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("建立 Dot 流式订阅失败: {e}")),
+    Err(first_err) if crate::protocol_client::is_retryable_transport_or_tls_error(&first_err) => {
+      crate::protocol_client::evict_protocol_http_client(proxy_url);
+      match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 240) {
+        Ok(fresh) => match send_attach(&fresh).await {
+          Ok(r) => r,
+          Err(e) => {
+            return ProtocolOutcome::FallbackWebView(format!(
+              "建立 Dot 流式订阅失败: {}",
+              crate::protocol_client::format_reqwest_error(&e)
+            ));
+          }
+        },
+        Err(_) => {
+          return ProtocolOutcome::FallbackWebView(format!(
+            "建立 Dot 流式订阅失败: {}",
+            crate::protocol_client::format_reqwest_error(&first_err)
+          ));
+        }
+      }
+    }
+    Err(e) => {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "建立 Dot 流式订阅失败: {}",
+        crate::protocol_client::format_reqwest_error(&e)
+      ));
+    }
   };
   if !attach_resp.status().is_success() {
     let st = attach_resp.status().as_u16();
@@ -3666,6 +3767,7 @@ async fn send_and_stream_via_asb(
   }
   let add_res = asb_unary_rpc(
     client,
+    proxy_url,
     session,
     "AddUserMessage",
     serde_json::json!({
@@ -3791,6 +3893,7 @@ async fn send_and_stream_via_asb(
   if accumulated.trim().is_empty() {
     if let ProtocolOutcome::Ok(read_val) = asb_unary_rpc(
       &client,
+      proxy_url,
       session,
       "ReadThread",
       serde_json::json!({ "threadId": thread_id, "includeTurns": true }),
@@ -3882,6 +3985,7 @@ async fn send_and_stream_with_session(
             if let Some(ref root_tid) = selected.active_root_thread_id {
               return send_and_stream_via_asb(
                 &client,
+                proxy_url,
                 session,
                 root_tid,
                 &canonical_url,
@@ -3899,6 +4003,7 @@ async fn send_and_stream_with_session(
       if let Some(ref root_tid) = selected.active_root_thread_id {
         return send_and_stream_via_asb(
           &client,
+          proxy_url,
           session,
           root_tid,
           &canonical_url,
@@ -3911,7 +4016,7 @@ async fn send_and_stream_with_session(
       return ProtocolOutcome::FallbackWebView("未能定位当前 Dot 助手的聊天房间".to_string());
     }
     ProtocolOutcome::FallbackWebView(tbo_err) => {
-      let (thread_id, canonical_url) = match resolve_aeon_thread_via_asb(&client, session).await {
+      let (thread_id, canonical_url) = match resolve_aeon_thread_via_asb(&client, proxy_url, session).await {
         ProtocolOutcome::Ok(pair) => pair,
         ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
         ProtocolOutcome::FallbackWebView(_) => return ProtocolOutcome::FallbackWebView(tbo_err),
@@ -3919,6 +4024,7 @@ async fn send_and_stream_with_session(
       };
       return send_and_stream_via_asb(
         &client,
+        proxy_url,
         session,
         &thread_id,
         &canonical_url,

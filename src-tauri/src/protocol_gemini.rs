@@ -2292,7 +2292,7 @@ pub mod desktop_browser_login {
 
       let mut cdp_baseline_tabs = HashSet::new();
       let mut cdp_available = false;
-      if let Ok(client) = reqwest::Client::builder()
+      if let Ok(client) = crate::platform::new_reqwest_client_builder()
         .no_proxy()
         .timeout(Duration::from_millis(300))
         .build()
@@ -2334,7 +2334,7 @@ pub mod desktop_browser_login {
       if !self.cdp_available {
         return Ok(None);
       }
-      let client = reqwest::Client::builder()
+      let client = crate::platform::new_reqwest_client_builder()
         .no_proxy()
         .timeout(Duration::from_millis(500))
         .build()

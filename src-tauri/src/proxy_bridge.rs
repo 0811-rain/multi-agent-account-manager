@@ -507,7 +507,9 @@ pub async fn connect_proxied_tcp(
     .write_all(connect_req.as_bytes())
     .await
     .map_err(|e| format!("发送代理 CONNECT 失败: {e}"))?;
-  let (resp_buf, resp_end) = read_http_head(&mut stream).await?;
+  let (resp_buf, resp_end) = tokio::time::timeout(CONNECT_TIMEOUT, read_http_head(&mut stream))
+    .await
+    .map_err(|_| "读取代理 CONNECT 响应超时".to_string())??;
   let status_line = std::str::from_utf8(&resp_buf[..resp_end])
     .unwrap_or_default()
     .lines()
@@ -617,6 +619,7 @@ fn resolve_http_proxy_bridge(upstream: &url::Url, public_only: bool) -> Result<u
       break;
     };
     if let Some(mut evicted) = guard.remove(&oldest_key) {
+      crate::protocol_client::evict_protocol_http_client_by_local_url(evicted.local_url.as_str());
       if let Some(tx) = evicted.shutdown.take() {
         let _ = tx.send(());
       }
@@ -761,24 +764,27 @@ async fn connect_upstream(upstream: &url::Url) -> Result<Box<dyn ProxyStream>, S
     return Ok(Box::new(stream));
   }
   let host = upstream.host_str().ok_or_else(|| "代理缺少主机".to_string())?.trim_matches(['[', ']']);
-  #[cfg(not(mobile))]
-  let handshake = async {
-    let tls = native_tls::TlsConnector::new().map_err(|err| err.to_string())?;
-    tokio_native_tls::TlsConnector::from(tls).connect(host, stream).await.map_err(|err| err.to_string())
-  };
-  #[cfg(mobile)]
   let handshake = async {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     let config = CONFIG.get_or_init(|| {
+      let _ = rustls::crypto::ring::default_provider().install_default();
       let mut roots = rustls::RootCertStore::empty();
       roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-      Arc::new(rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
+      #[cfg(not(any(target_os = "android", target_os = "ios")))]
+      {
+        for cert in rustls_native_certs::load_native_certs().certs {
+          let _ = roots.add(cert);
+        }
+      }
+      let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
       ))
       .with_safe_default_protocol_versions()
       .expect("valid TLS versions")
       .with_root_certificates(roots)
-      .with_no_client_auth())
+      .with_no_client_auth();
+      cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+      Arc::new(cfg)
     });
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
       .map_err(|err| err.to_string())?;
@@ -958,7 +964,9 @@ async fn connect_upstream_for_request(
         .write_all(req.as_bytes())
         .await
         .map_err(|e| format!("发送上游 CONNECT 失败: {e}"))?;
-      let (resp_buf, resp_end) = read_http_head(&mut remote).await?;
+      let (resp_buf, resp_end) = tokio::time::timeout(CONNECT_TIMEOUT, read_http_head(&mut remote))
+        .await
+        .map_err(|_| "读取上游代理 CONNECT 响应超时".to_string())??;
       let status_line = std::str::from_utf8(&resp_buf[..resp_end])
         .unwrap_or_default()
         .lines()
@@ -974,7 +982,12 @@ async fn connect_upstream_for_request(
       }
       return Ok((remote, true, resp_buf[resp_end..].to_vec()));
     } else {
-      socks5_handshake_connect(&mut remote, upstream, &target_host, target_port).await?;
+      tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        socks5_handshake_connect(&mut remote, upstream, &target_host, target_port),
+      )
+      .await
+      .map_err(|_| "SOCKS5 代理握手超时".to_string())??;
       return Ok((remote, true, Vec::new()));
     }
   }
@@ -1007,7 +1020,12 @@ async fn connect_upstream_for_request(
     rebuilt.push_str("\r\n");
     remote.write_all(rebuilt.as_bytes()).await.map_err(|e| e.to_string())?;
   } else {
-    socks5_handshake_connect(&mut remote, upstream, &target_host, target_port).await?;
+    tokio::time::timeout(
+      CONNECT_TIMEOUT,
+      socks5_handshake_connect(&mut remote, upstream, &target_host, target_port),
+    )
+    .await
+    .map_err(|_| "SOCKS5 代理握手超时".to_string())??;
     let path_and_query = match parsed_target.query() {
       Some(q) => format!("{}?{q}", parsed_target.path()),
       None => parsed_target.path().to_string(),

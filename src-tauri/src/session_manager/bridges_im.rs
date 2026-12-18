@@ -202,7 +202,7 @@ impl SessionManager {
     let outcome = tokio::select! {
       _ = &mut cancel_rx => return Err("__CANCELLED__".to_string()),
       out = async {
-        let _muse_turn = self.lock_muse_turn(&key).await;
+        let _channel_guard = self.acquire_account_protocol_channel(&key).await;
         let initial = if key.provider_id.is_hark() {
           crate::protocol_hark::send_and_poll_reply(
             proxy_url.as_ref(),

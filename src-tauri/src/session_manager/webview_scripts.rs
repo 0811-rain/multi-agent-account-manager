@@ -311,6 +311,10 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
         const DANGER_RE = /注销(?:账号|账户)|退出登录|退出账户|确认退出|删除账号|删除账户|停用账号|永久封禁|确认支付|确认付款|立即购买|确认订阅|充值|转账|更改邮箱|delete\s+(?:my\s+)?account|logout|log\s+out|sign\s+out|payment\s+checkout|purchase\s+now|transfer\s+money|deactivate\s+account|reset\s+account/i;
         window.__maamIsDangerText = (s) => DANGER_RE.test(String(s || ''));
         const PROMPT_RE = /授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|仅允许当前|永久允许|始终允许|总是允许|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,28}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
+        const AUTH_PAGE_HOST_RE = /(?:^|\.)(?:auth\.meta\.com|facebook\.com|instagram\.com|accounts\.google\.com|appleid\.apple\.com|idmsa\.apple\.com|login\.microsoftonline\.com)$/i;
+        const AUTH_PAGE_PATH_RE = /\/(?:login|signin|sign-in|oauth|checkpoint|two_factor|two-factor|2fa|authenticator|verify|sso)\b/i;
+        const EMPTY_PANEL_RE = /暂无(?:批准|审批)记录|没有(?:待处理|新的)?(?:批准|审批)|no\s+approvals?|approval\s+history/i;
+        const SHORT_AMBIGUOUS_BTN_RE = /^(?:批准|信任|同意|确认|approve|trust|accept|confirm)$/i;
         const ALWAYS_APPROVE_BTN_RE = /^(?:永久(?:允许|批准|同意|授权|信任)|始终(?:允许|批准|同意|授权)|总是(?:允许|批准|同意|授权)|一律(?:允许|批准|同意)|一直(?:允许|批准)|以后(?:都|均)(?:允许|批准)|全部(?:允许|批准|同意)|不再询问|记住此选择|always\s+(?:allow|approve|accept|permit|grant)|(?:allow|approve|accept|permit|grant)\s+(?:always|forever|permanently|all)|permanently\s+(?:allow|approve)|trust\s+always|remember\s+this(?:\s+choice)?)$/i;
         const SESSION_APPROVE_BTN_RE = /^(?:本(?:轮|次会话|次任务|对话)允许|此对话允许|会话内允许|allow\s+(?:for\s+)?(?:this\s+)?(?:session|chat|conversation)|allow\s+in\s+this\s+(?:chat|session|conversation))$/i;
         const SINGLE_APPROVE_BTN_RE = /^(?:仅?(?:允许|批准)(?:当前|本次|这一次|这次|此次|一次)|(?:允许|批准)(?:当前|本次|一次)?|本次(?:允许|批准)|同意(?:并继续)?|确认(?:授权|允许|继续)|继续执行|allow(?:\s+(?:once|this\s+time|current|this\s+\w+|access|upload|download|run|execute|use))?|approve(?:\s+(?:once|this\s+\w+))?|authorize|grant)$/i;
@@ -338,7 +342,10 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
         };
         const isActionableBtn = (b) => {
           if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
-          if (b.closest && b.closest('nav, aside')) return false;
+          const role = (b.getAttribute('role') || '').toLowerCase();
+          if (role === 'tab' || role === 'switch' || role === 'menuitem' || role === 'menuitemcheckbox' || role === 'menuitemradio') return false;
+          if (b.hasAttribute('aria-pressed') || b.hasAttribute('aria-selected')) return false;
+          if (b.closest && b.closest('nav, aside, header, [role="tablist"], [data-hatch-status-panel-card]')) return false;
           if (b.closest && (b.closest('[data-dh-pill]') || b.closest('[data-dh-desktop-card]'))) return false;
           return isElVisible(b);
         };
@@ -381,7 +388,17 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           const targets = [];
           const seenBoxes = new Set();
           try {
-            const allBtns = collectButtons(document);
+            const host = (location && location.hostname ? location.hostname : '').toLowerCase();
+            const path = (location && location.pathname ? location.pathname : '').toLowerCase();
+            if (AUTH_PAGE_HOST_RE.test(host) || AUTH_PAGE_PATH_RE.test(path)) {
+              return targets;
+            }
+            const visibleDialogs = Array.from(
+              document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]')
+            ).filter((el) => isElVisible(el));
+            const allBtns = visibleDialogs.length > 0
+              ? visibleDialogs.flatMap((d) => collectButtons(d))
+              : collectButtons(document);
             for (const b of allBtns) {
               if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
               const quickLbl = getBtnQuickLabel(b);
@@ -393,12 +410,12 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
               let bestFallback = null;
               let bestModal = null;
               for (let step = 0; step < 8 && cur && cur !== document.body && cur !== document.documentElement; step++) {
-                if (cur.tagName === 'NAV' || cur.tagName === 'ASIDE') break;
+                if (cur.tagName === 'NAV' || cur.tagName === 'ASIDE' || cur.tagName === 'HEADER') break;
                 let isModal = false;
                 try { isModal = typeof cur.matches === 'function' && cur.matches(MODAL_BOX_SEL); } catch (_) {}
                 const txt = (cur.textContent || '').trim();
                 if (txt.length > 6000) break;
-                if (txt.length >= 4 && !DANGER_RE.test(txt)) {
+                if (txt.length >= 4 && !DANGER_RE.test(txt) && !EMPTY_PANEL_RE.test(txt)) {
                   const boxBtns = collectButtons(cur).filter((x) => {
                     const q = getBtnQuickLabel(x);
                     return q && isActionableBtn(x);
@@ -409,7 +426,12 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
                       const xLbl = getBtnLabel(x);
                       return APPROVE_BTN_RE.test(xLbl) && !REJECT_BTN_RE.test(xLbl) && !DANGER_RE.test(xLbl);
                     });
-                    if (approveBtns.length > 0 && (hasReject || (isModal && PROMPT_RE.test(txt)) || (PROMPT_RE.test(txt) && txt.length < 1800))) {
+                    const allShortAmbiguous = approveBtns.length > 0 && approveBtns.every((x) => SHORT_AMBIGUOUS_BTN_RE.test(getBtnLabel(x)));
+                    const promptMatched = PROMPT_RE.test(txt);
+                    const contextOk = allShortAmbiguous
+                      ? (hasReject || (isModal && promptMatched))
+                      : (hasReject || (isModal && promptMatched) || (promptMatched && txt.length < 1800));
+                    if (approveBtns.length > 0 && contextOk) {
                       const cand = { box: cur, approveBtns, text: txt };
                       if (isModal) {
                         bestModal = cand;
@@ -1873,7 +1895,7 @@ __MAAM_AUTO_APPROVE_WATCHER__
 pub(super) const DOM_PAINT_READY_JS: &str = r#"(() => {
   try {
     if (location.href === 'about:blank') return false;
-    if (document.readyState !== 'complete') return false;
+    if (document.readyState === 'loading') return false;
     const body = document.body;
     if (!body) return false;
     const sheets = document.querySelectorAll('link[rel~="stylesheet"]');
@@ -2008,9 +2030,9 @@ pub(super) const DOM_PAINT_READY_JS: &str = r#"(() => {
     }
 
     if (document.visibilityState === 'hidden') {
-      return (Date.now() - window.__maamReadySince) >= 350;
+      return (Date.now() - window.__maamReadySince) >= 180;
     }
-    return (window.__maamReadyFrames || 0) >= 2 || (Date.now() - window.__maamReadySince) >= 600;
+    return (window.__maamReadyFrames || 0) >= 1 || (Date.now() - window.__maamReadySince) >= 250;
   } catch (_) {
     return false;
   }

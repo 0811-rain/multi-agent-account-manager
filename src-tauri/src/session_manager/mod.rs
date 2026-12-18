@@ -104,6 +104,8 @@ pub struct DesktopWebviewRectSpec {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagerSnapshot {
+  #[serde(default)]
+  pub state_version: u64,
   pub platform: &'static str,
   pub providers: Vec<ProviderInfo>,
   pub accounts: Vec<AccountRecord>,
@@ -1098,7 +1100,7 @@ pub struct SessionManager {
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
   cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
   pub(crate) cue_account_turn_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-  group_cue_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
+  group_cue_watchers: std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Sender<bool>>>,
   dot_followup_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
   group_webview_interactions:
     std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<(String, Option<String>)>>>,
@@ -1118,7 +1120,20 @@ pub struct SessionManager {
 
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
+    crate::observability::init(app_data_dir.clone());
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
+    crate::observability::set_telemetry_enabled(loaded.store.settings.telemetry_enabled);
+    crate::observability::log_event(
+      "INFO",
+      "app",
+      &format!(
+        "startup version={} platform={} arch={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+      ),
+    );
+    crate::observability::record_feature("app.launch");
     let mut startup_store_dirty = false;
     let prev_device_id = loaded.store.settings.webdav.sync_device_id.clone();
     let _local_device_id = loaded.store.settings.webdav.ensure_device_id();
@@ -1332,8 +1347,11 @@ impl SessionManager {
     next
   }
 
-  pub(crate) async fn lock_muse_turn(&self, key: &AccountKey) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-    if !key.provider_id.is_muse() {
+  pub(crate) async fn acquire_account_protocol_channel(
+    &self,
+    key: &AccountKey,
+  ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if key.provider_id.is_external() {
       return None;
     }
     let lock = {
@@ -1341,6 +1359,14 @@ impl SessionManager {
       Arc::clone(locked.group_member_locks.entry(base_account_key(key)).or_default())
     };
     Some(lock.lock_owned().await)
+  }
+
+  #[allow(dead_code)]
+  pub(crate) async fn lock_muse_turn(
+    &self,
+    key: &AccountKey,
+  ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    self.acquire_account_protocol_channel(key).await
   }
 
   async fn send_muse_protocol_with_tracking(
@@ -2262,7 +2288,11 @@ impl SessionManager {
       })
       .collect::<Vec<_>>();
 
+    static SNAPSHOT_STATE_VERSION: std::sync::atomic::AtomicU64 =
+      std::sync::atomic::AtomicU64::new(1);
+
     ManagerSnapshot {
+      state_version: SNAPSHOT_STATE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
       platform: current_platform_name(),
       providers,
       accounts: locked.store.accounts.clone(),
@@ -3060,11 +3090,15 @@ impl SessionManager {
     entry.probe_notify.notify_one();
     if let Some(popup_label) = entry.popup_label {
       if let Some(popup_win) = app.get_webview_window(&popup_label) {
+        #[cfg(target_os = "macos")]
+        platform::detach_macos_popup_navigation_delegate(&popup_win);
         let _ = popup_win.close();
       }
     }
     if let Some(wv) = app.get_webview(&entry.webview_label) {
       let _ = wv.hide();
+      #[cfg(target_os = "macos")]
+      platform::detach_macos_navigation_delegate(&wv);
       let _ = wv.close();
     }
   }
@@ -3422,6 +3456,8 @@ impl SessionManager {
         if let Some(entry) = locked.warm_pool.get_mut(&old_slot.account_key) {
           if let Some(popup_label) = entry.popup_label.take() {
             if let Some(popup_win) = app.get_webview_window(&popup_label) {
+              #[cfg(target_os = "macos")]
+              platform::detach_macos_popup_navigation_delegate(&popup_win);
               let _ = popup_win.close();
             }
           }
@@ -3909,6 +3945,192 @@ impl SessionManager {
         self.apply_logged_out_state(app, key, 0).await;
       }
     }
+  }
+
+  pub fn start_observability_loop(self: &Arc<Self>) {
+    let mgr = Arc::clone(self);
+    tauri::async_runtime::spawn(async move {
+      tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+      loop {
+        mgr.flush_telemetry_tick().await;
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+      }
+    });
+  }
+
+  async fn flush_telemetry_tick(&self) {
+    if !crate::observability::is_telemetry_enabled() {
+      return;
+    }
+    let Some(official_url) = crate::self_hosted_sync::official_server_url() else {
+      return;
+    };
+    let (token_opt, is_pro, locale) = {
+      let locked = self.inner.lock().await;
+      let acct = &locked.store.cloud_account;
+      let is_official = acct.is_logged_in()
+        && crate::self_hosted_sync::same_server_origin(&official_url, &acct.server_url);
+      let tok = is_official.then(|| acct.access_token.clone());
+      let pro = is_official
+        && acct.plan.eq_ignore_ascii_case("pro")
+        && (acct.plan_expires_at_ms == 0 || acct.plan_expires_at_ms > now_ms());
+      let loc = if self.ui_english.load(Ordering::Relaxed) {
+        "en"
+      } else {
+        "zh-CN"
+      };
+      (tok, pro, loc)
+    };
+    let _ = crate::observability::flush_telemetry_once(
+      &official_url,
+      token_opt.as_deref(),
+      is_pro,
+      locale,
+    )
+    .await;
+  }
+
+  async fn build_diagnostic_meta_and_auth(
+    &self,
+  ) -> (serde_json::Value, Option<String>, Option<String>, PathBuf) {
+    let official_url = crate::self_hosted_sync::official_server_url();
+    let locked = self.inner.lock().await;
+    let mut provider_counts: HashMap<String, usize> = HashMap::new();
+    let mut auth_count = 0usize;
+    for acc in &locked.store.accounts {
+      *provider_counts
+        .entry(acc.provider_id.as_str().to_string())
+        .or_insert(0) += 1;
+      if acc.auth_state == AuthState::Authenticated {
+        auth_count += 1;
+      }
+    }
+    let acct = &locked.store.cloud_account;
+    let is_official = acct.is_logged_in()
+      && official_url
+        .as_deref()
+        .is_some_and(|u| crate::self_hosted_sync::same_server_origin(u, &acct.server_url));
+    let official_token = is_official.then(|| acct.access_token.clone());
+    let is_pro = is_official
+      && acct.plan.eq_ignore_ascii_case("pro")
+      && (acct.plan_expires_at_ms == 0 || acct.plan_expires_at_ms > now_ms());
+
+    let meta = serde_json::json!({
+      "appVersion": env!("CARGO_PKG_VERSION"),
+      "platform": crate::observability::normalized_platform_name(),
+      "osInfo": crate::observability::os_info_label(),
+      "accountCount": locked.store.accounts.len(),
+      "authenticatedCount": auth_count,
+      "providerCounts": provider_counts,
+      "groupCount": locked.store.group_chats.len(),
+      "externalAgentCount": locked.store.external_agents.len(),
+      "proxyPoolCount": locked.store.proxy_pools.len(),
+      "relayProxyEnabled": locked.store.settings.relay_proxy.enabled,
+      "enableProtocolTransport": locked.store.settings.enable_protocol_transport,
+      "autoApprove": locked.store.settings.auto_approve,
+      "preventSleep": locked.store.settings.prevent_sleep,
+      "officialAccountLoggedIn": is_official,
+      "isPro": is_pro,
+      "cloudSyncProvider": format!("{:?}", locked.store.settings.webdav.provider),
+      "autoSyncEnabled": locked.store.settings.webdav.auto_sync_enabled,
+      "telemetryEnabled": locked.store.settings.telemetry_enabled,
+    });
+    (meta, official_url, official_token, locked.app_data_dir.clone())
+  }
+
+  pub async fn build_diagnostic_preview(&self) -> crate::observability::DiagnosticPreview {
+    let (meta, official_url, _, _) = self.build_diagnostic_meta_and_auth().await;
+    let (logs_preview, log_lines) = crate::observability::read_sanitized_logs(128 * 1024);
+    let byte_size = logs_preview.len();
+    crate::observability::DiagnosticPreview {
+      report_server_configured: official_url.is_some(),
+      platform: crate::observability::normalized_platform_name().to_string(),
+      app_version: env!("CARGO_PKG_VERSION").to_string(),
+      os_info: crate::observability::os_info_label(),
+      log_lines,
+      byte_size,
+      meta,
+      logs_preview,
+    }
+  }
+
+  pub async fn export_diagnostic_bundle(
+    &self,
+    app: &AppHandle,
+    summary: Option<String>,
+  ) -> Result<crate::observability::DiagnosticSubmitResult, String> {
+    let (meta, _, _, app_data_dir) = self.build_diagnostic_meta_and_auth().await;
+    let clean_summary = crate::observability::sanitize_diagnostic_text(
+      summary.as_deref().unwrap_or("").trim(),
+    );
+    let (logs, log_lines) = crate::observability::read_sanitized_logs(256 * 1024);
+    let meta_pretty = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".to_string());
+    let bundle = format!(
+      "=== Diehao Diagnostic Bundle ===\nGeneratedAtMs: {}\nSummary: {}\n\n--- Environment Meta (Sanitized) ---\n{}\n\n--- Logs (Sanitized) ---\n{}\n",
+      now_ms(),
+      if clean_summary.is_empty() { "(none)" } else { &clean_summary },
+      meta_pretty,
+      if logs.is_empty() { "(no logs recorded)" } else { &logs }
+    );
+    let byte_size = bundle.len();
+    let filename = format!("diehao-diag-{}.txt", now_ms() / 1000);
+    #[cfg(desktop)]
+    let configured_dir = self.configured_download_directory();
+    #[cfg(not(desktop))]
+    let configured_dir: Option<PathBuf> = None;
+    let base_dir = configured_dir
+      .or_else(|| app.path().download_dir().ok().filter(|p| p.is_dir()))
+      .unwrap_or_else(|| app_data_dir.clone());
+    let dest = base_dir.join(&filename);
+    let fallback_dest = app_data_dir.join(&filename);
+    let written_path = if std::fs::write(&dest, bundle.as_bytes()).is_ok() {
+      dest
+    } else {
+      std::fs::write(&fallback_dest, bundle.as_bytes())
+        .map_err(|e| format!("写入本地诊断日志失败: {e}"))?;
+      fallback_dest
+    };
+    crate::observability::record_feature("diag.export");
+    let path_str = written_path.to_string_lossy().to_string();
+    Ok(crate::observability::DiagnosticSubmitResult {
+      report_id: None,
+      uploaded: false,
+      saved_local_path: Some(path_str.clone()),
+      log_lines,
+      byte_size,
+      message: format!("已导出脱敏诊断日志：{path_str}"),
+    })
+  }
+
+  pub async fn submit_diagnostic_report(
+    &self,
+    _app: &AppHandle,
+    summary: Option<String>,
+  ) -> Result<crate::observability::DiagnosticSubmitResult, String> {
+    let (meta, official_url, official_token, _) = self.build_diagnostic_meta_and_auth().await;
+    let Some(base_url) = official_url else {
+      return Err("当前安装包未配置官方日志接收服务，请改用「导出本地日志」发给开发者".to_string());
+    };
+    let clean_summary = summary.as_deref().unwrap_or("").trim();
+    let (logs, log_lines) = crate::observability::read_sanitized_logs(256 * 1024);
+    let byte_size = logs.len();
+    let report_id = crate::observability::submit_diagnostic_report_to_server(
+      &base_url,
+      official_token.as_deref(),
+      clean_summary,
+      &meta,
+      &logs,
+    )
+    .await?;
+    crate::observability::record_feature("diag.submit");
+    Ok(crate::observability::DiagnosticSubmitResult {
+      report_id: Some(report_id.clone()),
+      uploaded: true,
+      saved_local_path: None,
+      log_lines,
+      byte_size,
+      message: format!("脱敏日志已上报，工单号：{report_id}"),
+    })
   }
 }
 
