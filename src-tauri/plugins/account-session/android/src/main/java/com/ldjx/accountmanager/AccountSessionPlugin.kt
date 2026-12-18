@@ -502,7 +502,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 RecentAccountPages.discardProfile(args.uuid)
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                    LegacyCookieVault.setCookies(activity, args.uuid, pairs, args.clearHosts) {
+                    LegacyCookieVault.setCookies(activity, args.uuid, pairs, args.clearHosts.toList()) {
                         invoke.resolve(JSObject())
                     }
                     return@runOnUiThread
@@ -578,7 +578,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                     val ret = JSObject().apply {
-                        put("cookies", LegacyCookieVault.exportCookies(activity, args.uuid, args.urls, args.allowedHosts))
+                        put("cookies", LegacyCookieVault.exportCookies(activity, args.uuid, args.urls.toList(), args.allowedHosts.toList()))
                     }
                     invoke.resolve(ret)
                     return@runOnUiThread
