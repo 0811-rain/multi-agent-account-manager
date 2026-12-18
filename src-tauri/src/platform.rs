@@ -1551,7 +1551,7 @@ mod macos_traffic_lights {
   use objc2::rc::{Retained, Weak};
   use objc2::runtime::AnyObject;
   use objc2::{class, msg_send, MainThreadMarker};
-  use objc2_foundation::{NSPoint, NSRect, NSString};
+  use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
   use std::cell::{Cell, RefCell};
   use std::collections::HashMap;
   use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1611,8 +1611,45 @@ mod macos_traffic_lights {
     if titlebar_view.is_null() {
       return;
     }
-    let tb_frame: NSRect = msg_send![titlebar_view, frame];
+    let titlebar_container: *mut AnyObject = msg_send![titlebar_view, superview];
+    let win_frame: NSRect = msg_send![ns_window, frame];
     let container_h = (center_y + 25.0).max(52.0);
+    let rect_differs = |a: NSRect, b: NSRect| {
+      (a.origin.x - b.origin.x).abs() > 0.25
+        || (a.origin.y - b.origin.y).abs() > 0.25
+        || (a.size.width - b.size.width).abs() > 0.25
+        || (a.size.height - b.size.height).abs() > 0.25
+    };
+    if !titlebar_container.is_null() && win_frame.size.width > 0.0 {
+      let theme_frame: *mut AnyObject = msg_send![titlebar_container, superview];
+      let container_y = if !theme_frame.is_null() {
+        let theme_flipped: objc2::runtime::Bool = msg_send![theme_frame, isFlipped];
+        if theme_flipped.as_bool() {
+          0.0
+        } else {
+          (win_frame.size.height - container_h).max(0.0)
+        }
+      } else {
+        (win_frame.size.height - container_h).max(0.0)
+      };
+      let new_container = NSRect::new(
+        NSPoint::new(0.0, container_y),
+        NSSize::new(win_frame.size.width, container_h),
+      );
+      let cur_container: NSRect = msg_send![titlebar_container, frame];
+      if rect_differs(cur_container, new_container) {
+        let _: () = msg_send![titlebar_container, setFrame: new_container];
+      }
+      let new_tb_frame = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(win_frame.size.width, container_h),
+      );
+      let cur_tb_frame: NSRect = msg_send![titlebar_view, frame];
+      if rect_differs(cur_tb_frame, new_tb_frame) {
+        let _: () = msg_send![titlebar_view, setFrame: new_tb_frame];
+      }
+    }
+    let tb_frame: NSRect = msg_send![titlebar_view, frame];
     let tb_h = if tb_frame.size.height > 0.0 {
       tb_frame.size.height
     } else {
