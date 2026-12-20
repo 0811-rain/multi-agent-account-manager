@@ -383,7 +383,7 @@ fn resolve_same_origin_token<'a>(
 
 fn shared_http_client() -> Result<&'static reqwest::Client, String> {
   let res = SHARED_HTTP_CLIENT.get_or_init(|| {
-    reqwest::Client::builder()
+    crate::platform::new_reqwest_client_builder()
       .user_agent(format!(
         "multi-agent-account-manager/{}",
         env!("CARGO_PKG_VERSION")
