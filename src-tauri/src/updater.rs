@@ -447,7 +447,19 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     if let Ok(fork) = serde_json::from_str::<GithubRelease>(&fork_body) {
       if let Some(rest) = fork.tag_name.strip_prefix("clean-v") {
         let base = rest.split("-r").next().unwrap_or(rest).to_string();
-        if is_newer_version(&current_version, &base) {
+        // The build workflow tag still hard-codes an old base version,
+        // so also accept a fork release published after the upstream
+        // release as the clean build for that upstream version.
+        let fork_newer_than_upstream = match (
+          fork.published_at.as_deref(),
+          release.published_at.as_deref(),
+        ) {
+          (Some(f), Some(u)) => f > u,
+          _ => false,
+        };
+        if is_newer_version(&current_version, &base)
+          || (upstream_newer && fork_newer_than_upstream)
+        {
           clean_asset = select_github_asset(&fork.assets, platform_key).cloned();
           clean_tag = Some(fork.tag_name.clone());
           clean_base = Some(base);
