@@ -3225,11 +3225,21 @@ let desktopSplitSocialSearchQuery = "";
 type DesktopSocialSwitchMode = "split" | "rail";
 let desktopSocialEnabled = (() => {
   try {
-    // CLEAN BUILD: split workspace on by default (right pane is our
-    // open creative studio, not the closed social extension).
+    // CLEAN BUILD r7: original split workspace = left AI / right
+    // social platforms. One-time migration so upgraders whose old
+    // setting stored "0" still see the top split control; after
+    // that the user's own toggle is respected.
+    if (!localStorage.getItem("maam_clean_split_migrated_v2")) {
+      localStorage.setItem("maam_clean_split_migrated_v2", "1");
+      localStorage.setItem(DESKTOP_SOCIAL_ENABLED_KEY, "1");
+      localStorage.setItem(DESKTOP_SOCIAL_SWITCH_MODE_KEY, "split");
+      localStorage.setItem(DESKTOP_SPLIT_VIEW_MODE_KEY, "both");
+      desktopSplitViewMode = "both";
+      return true;
+    }
     return localStorage.getItem(DESKTOP_SOCIAL_ENABLED_KEY) !== "0";
   } catch {
-    return false;
+    return true;
   }
 })();
 let desktopSocialSwitchMode: DesktopSocialSwitchMode = (() => {
@@ -5988,10 +5998,12 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
 
   const extCtx = buildDesktopExtensionContext(state);
   const rawSplitTab = findRawSplitExtensionTab();
-  // CLEAN BUILD: keep the split tab chip visible too, so both the
-  // studio tab and the split control appear in the top bar.
-  const extTabs = getDesktopExtensionTabs();
-  void rawSplitTab;
+  // Original layout: the split (social) tab has no top chip; it is
+  // reached via the 助手/分屏/社交 segmented control. Other
+  // extension tabs (e.g. 创作工作台) keep their top chips.
+  const extTabs = getDesktopExtensionTabs().filter(
+    (tab) => tab.id !== rawSplitTab?.id
+  );
   const splitExtTab = findSplitExtensionTab();
   const activeExtTab = findDesktopExtensionTab(desktopTab);
   const splitSegActive = desktopTab === "chats";
@@ -11274,7 +11286,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <label class="setting-row" style="padding:0;" for="appearance-social-enabled">
           <div>
             <div class="appearance-title">${tHtml("启用多屏工作台")}</div>
-            <div class="appearance-sub">${tHtml("开启后左侧 AI 对话、右侧创作工作台并排显示（分屏）；关闭可保持界面简洁")}</div>
+            <div class="appearance-sub">${tHtml("开启后左侧 AI 对话、右侧社交平台账号并排显示（原版双屏：左 AI / 右社交）；创作工作台在顶部标签全屏打开")}</div>
           </div>
           <input id="appearance-social-enabled" class="setting-checkbox" type="checkbox" ${desktopSocialEnabled ? "checked" : ""} />
         </label>

@@ -1,12 +1,17 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { memo, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Background,
+  BackgroundVariant,
   Controls,
   Handle,
+  MarkerType,
   MiniMap,
+  Panel,
   Position,
   ReactFlow,
+  ReactFlowProvider,
+  useReactFlow,
   type Connection,
   type Edge,
   type OnEdgesChange,
@@ -115,6 +120,8 @@ interface Store {
   projects: StudioSummary[];
   project: StudioProject | null;
   selectedKey: string | null;
+  selectedKeys: string[];
+  selectedEdgeKeys: string[];
   dirty: boolean;
   busy: boolean;
   error: string;
@@ -128,6 +135,8 @@ const store: Store = {
   projects: [],
   project: null,
   selectedKey: null,
+  selectedKeys: [],
+  selectedEdgeKeys: [],
   dirty: false,
   busy: false,
   error: "",
@@ -196,6 +205,10 @@ export async function openProject(id: string) {
       projectId: id,
     });
     store.selectedKey = store.project.nodes[0]?.key ?? null;
+    store.selectedKeys = store.selectedKey ? [store.selectedKey] : [];
+    store.selectedEdgeKeys = [];
+    historyPast.length = 0;
+    historyFuture.length = 0;
     store.dirty = false;
     store.error = "";
   } catch (e) {
@@ -256,13 +269,84 @@ function mutateNode(key: string, fn: (n: StudioNodeData) => void) {
   });
 }
 
+// Undo/redo history (snapshot stacks, per React Flow advanced-pattern
+// guidance: record discrete actions and drag start, not selection /
+// viewport / every keystroke).
+interface GraphSnapshot {
+  nodes: StudioNodeData[];
+  edges: StudioEdgeData[];
+}
+const historyPast: GraphSnapshot[] = [];
+const historyFuture: GraphSnapshot[] = [];
+let clipboard: GraphSnapshot | null = null;
+
+function graphSnapshot(): GraphSnapshot | null {
+  if (!store.project) return null;
+  return structuredClone({
+    nodes: store.project.nodes,
+    edges: store.project.edges,
+  });
+}
+function pushHistory() {
+  const snap = graphSnapshot();
+  if (!snap) return;
+  historyPast.push(snap);
+  if (historyPast.length > 60) historyPast.shift();
+  historyFuture.length = 0;
+}
+function applySnapshot(snap: GraphSnapshot) {
+  if (!store.project) return;
+  store.project.nodes = structuredClone(snap.nodes);
+  store.project.edges = structuredClone(snap.edges);
+  store.dirty = true;
+  if (
+    store.selectedKey &&
+    !store.project.nodes.some((n) => n.key === store.selectedKey)
+  ) {
+    store.selectedKey = null;
+    store.selectedKeys = [];
+  }
+  emit();
+}
+function undoGraph() {
+  const prev = historyPast.pop();
+  const cur = graphSnapshot();
+  if (!prev || !cur) return;
+  historyFuture.push(cur);
+  applySnapshot(prev);
+}
+function redoGraph() {
+  const next = historyFuture.pop();
+  const cur = graphSnapshot();
+  if (!next || !cur) return;
+  historyPast.push(cur);
+  applySnapshot(next);
+}
+function wouldCreateCycle(from: string, to: string): boolean {
+  if (!store.project) return false;
+  const adj = new Map<string, string[]>();
+  for (const e of store.project.edges) {
+    adj.set(e.from, [...(adj.get(e.from) ?? []), e.to]);
+  }
+  const stack = [to];
+  const seen = new Set<string>();
+  while (stack.length) {
+    const cur = stack.pop()!;
+    if (cur === from) return true;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    stack.push(...(adj.get(cur) ?? []));
+  }
+  return false;
+}
+
 // ------------------------------------------------------------------
 // Canvas node rendering
 // ------------------------------------------------------------------
 
 type FlowNode = Node<{ node: StudioNodeData }, "studio">;
 
-function StudioNodeView({ data, selected }: NodeProps<FlowNode>) {
+const StudioNodeView = memo(function StudioNodeView({ data, selected }: NodeProps<FlowNode>) {
   const node = data.node;
   const color = KIND_COLORS[node.kind] ?? "#9aa0a6";
   const statusColor =
@@ -282,7 +366,10 @@ function StudioNodeView({ data, selected }: NodeProps<FlowNode>) {
         background: "rgba(24,28,38,0.96)",
         color: "#e8eaed",
         padding: "10px 12px",
-        boxShadow: "0 6px 18px rgba(0,0,0,0.35)",
+        boxShadow:
+          node.status === "running"
+            ? "0 0 0 2px rgba(253,214,99,0.55), 0 6px 18px rgba(0,0,0,0.35)"
+            : "0 6px 18px rgba(0,0,0,0.35)",
         fontSize: 12,
       }}
     >
@@ -347,7 +434,7 @@ function StudioNodeView({ data, selected }: NodeProps<FlowNode>) {
       <Handle type="source" position={Position.Right} />
     </div>
   );
-}
+});
 
 const nodeTypes = { studio: StudioNodeView };
 
@@ -355,9 +442,10 @@ const nodeTypes = { studio: StudioNodeView };
 // Main app
 // ------------------------------------------------------------------
 
-export function StudioApp() {
+function StudioAppInner() {
   useSyncExternalStore(subscribe, () => version);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const reactFlow = useReactFlow();
   const project = store.project;
   const running = project?.run_status === "running";
 
@@ -404,18 +492,31 @@ export function StudioApp() {
         y: node.y ?? 80 + Math.floor(idx / 4) * 200,
       },
       data: { node },
-      selected: node.key === store.selectedKey,
+      selected:
+        store.selectedKeys.includes(node.key) ||
+        node.key === store.selectedKey,
     }));
   }, [project, store.selectedKey, version]);
 
   const flowEdges: Edge[] = useMemo(() => {
     if (!project) return [];
-    return project.edges.map((e, idx) => ({
-      id: `e-${e.from}-${e.to}-${idx}`,
-      source: e.from,
-      target: e.to,
-      animated: running,
-    }));
+    return project.edges.map((e, idx) => {
+      const id = `e-${e.from}-${e.to}-${idx}`;
+      const targetRunning =
+        project.nodes.find((n) => n.key === e.to)?.status === "running";
+      return {
+        id,
+        source: e.from,
+        target: e.to,
+        type: "smoothstep" as const,
+        animated: running && targetRunning,
+        selected: store.selectedEdgeKeys.includes(id),
+        markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
+        style: {
+          strokeWidth: store.selectedEdgeKeys.includes(id) ? 2.6 : 1.6,
+        },
+      };
+    });
   }, [project, running]);
 
   const selected =
@@ -423,6 +524,14 @@ export function StudioApp() {
 
   const onNodesChange: OnNodesChange<FlowNode> = (changes) => {
     for (const change of changes) {
+      if (change.type === "select") {
+        const set = new Set(store.selectedKeys);
+        if (change.selected) set.add(change.id);
+        else set.delete(change.id);
+        store.selectedKeys = [...set];
+        if (change.selected) store.selectedKey = change.id;
+        emit();
+      }
       if (change.type === "position" && change.position) {
         const { x, y } = change.position;
         mutateNode(change.id, (n) => {
@@ -435,7 +544,15 @@ export function StudioApp() {
 
   const onEdgesChange: OnEdgesChange = (changes) => {
     for (const change of changes) {
+      if (change.type === "select") {
+        const set = new Set(store.selectedEdgeKeys);
+        if (change.selected) set.add(change.id);
+        else set.delete(change.id);
+        store.selectedEdgeKeys = [...set];
+        emit();
+      }
       if (change.type === "remove") {
+        pushHistory();
         mutateProject((p) => {
           p.edges = p.edges.filter(
             (e, idx) => `e-${e.from}-${e.to}-${idx}` !== change.id
@@ -445,8 +562,25 @@ export function StudioApp() {
     }
   };
 
+  const isValidConnection = (conn: Connection | Edge) => {
+    if (!conn.source || !conn.target || conn.source === conn.target)
+      return false;
+    if (
+      project?.edges.some(
+        (e) => e.from === conn.source && e.to === conn.target
+      )
+    )
+      return false;
+    return !wouldCreateCycle(conn.source, conn.target);
+  };
+
   const onConnect = (conn: Connection) => {
     if (!conn.source || !conn.target || conn.source === conn.target) return;
+    if (wouldCreateCycle(conn.source, conn.target)) {
+      store.toast("不能连成环：工作流必须是有向无环图");
+      return;
+    }
+    pushHistory();
     mutateProject((p) => {
       if (!p.edges.some((e) => e.from === conn.source && e.to === conn.target)) {
         p.edges.push({ from: conn.source!, to: conn.target! });
@@ -456,6 +590,7 @@ export function StudioApp() {
 
   const autoLayout = () => {
     if (!project) return;
+    pushHistory();
     const g = new dagre.graphlib.Graph();
     g.setGraph({ rankdir: "LR", nodesep: 60, ranksep: 110 });
     g.setDefaultEdgeLabel(() => ({}));
@@ -479,6 +614,7 @@ export function StudioApp() {
 
   const addNode = (kind: string) => {
     if (!project) return;
+    pushHistory();
     const base = `n${project.nodes.length + 1}`;
     let key = base;
     let suffix = 2;
@@ -501,11 +637,119 @@ export function StudioApp() {
       });
     });
     store.selectedKey = key;
+    store.selectedKeys = [key];
+    emit();
+  };
+
+  const duplicateSelected = () => {
+    if (!project || store.selectedKeys.length === 0) return;
+    pushHistory();
+    const idMap = new Map<string, string>();
+    mutateProject((p) => {
+      for (const key of store.selectedKeys) {
+        const src = p.nodes.find((n) => n.key === key);
+        if (!src) continue;
+        let nk = `${key}-copy`;
+        let i = 2;
+        while (p.nodes.some((n) => n.key === nk)) nk = `${key}-copy${i++}`;
+        idMap.set(key, nk);
+        p.nodes.push({
+          ...structuredClone(src),
+          key: nk,
+          title: `${src.title} 副本`,
+          x: (src.x ?? 80) + 36,
+          y: (src.y ?? 80) + 36,
+          status: "idle",
+          output_text: "",
+          output_files: [],
+          error: null,
+        });
+      }
+      for (const e of [...p.edges]) {
+        const f = idMap.get(e.from);
+        const t = idMap.get(e.to);
+        if (f && t) p.edges.push({ from: f, to: t });
+      }
+    });
+    store.selectedKeys = [...idMap.values()];
+    store.selectedKey = store.selectedKeys[0] ?? null;
+    emit();
+  };
+
+  const copySelected = () => {
+    if (!project || store.selectedKeys.length === 0) return;
+    clipboard = {
+      nodes: structuredClone(
+        project.nodes.filter((n) => store.selectedKeys.includes(n.key))
+      ),
+      edges: structuredClone(
+        project.edges.filter(
+          (e) =>
+            store.selectedKeys.includes(e.from) &&
+            store.selectedKeys.includes(e.to)
+        )
+      ),
+    };
+    store.toast(`已复制 ${clipboard.nodes.length} 个节点`);
+  };
+
+  const pasteClipboard = () => {
+    if (!project || !clipboard || clipboard.nodes.length === 0) return;
+    pushHistory();
+    const idMap = new Map<string, string>();
+    mutateProject((p) => {
+      for (const src of clipboard!.nodes) {
+        let nk = `${src.key}-paste`;
+        let i = 2;
+        while (p.nodes.some((n) => n.key === nk)) nk = `${src.key}-paste${i++}`;
+        idMap.set(src.key, nk);
+        p.nodes.push({
+          ...structuredClone(src),
+          key: nk,
+          x: (src.x ?? 80) + 48,
+          y: (src.y ?? 80) + 48,
+          status: "idle",
+          output_text: "",
+          output_files: [],
+          error: null,
+        });
+      }
+      for (const e of clipboard!.edges) {
+        const f = idMap.get(e.from);
+        const t = idMap.get(e.to);
+        if (f && t) p.edges.push({ from: f, to: t });
+      }
+    });
+    store.selectedKeys = [...idMap.values()];
+    store.selectedKey = store.selectedKeys[0] ?? null;
+    emit();
+  };
+
+  const deleteSelection = () => {
+    if (!project) return;
+    if (store.selectedKeys.length === 0 && store.selectedEdgeKeys.length === 0)
+      return;
+    pushHistory();
+    const nodeKeys = new Set(store.selectedKeys);
+    const edgeIds = new Set(store.selectedEdgeKeys);
+    mutateProject((p) => {
+      p.edges = p.edges.filter(
+        (e, idx) =>
+          !edgeIds.has(`e-${e.from}-${e.to}-${idx}`) &&
+          !nodeKeys.has(e.from) &&
+          !nodeKeys.has(e.to)
+      );
+      p.nodes = p.nodes.filter((n) => !nodeKeys.has(n.key));
+    });
+    store.selectedKeys = [];
+    store.selectedEdgeKeys = [];
+    store.selectedKey = null;
     emit();
   };
 
   const deleteSelected = () => {
     if (!selected) return;
+    pushHistory();
     const key = selected.key;
     mutateProject((p) => {
       p.nodes = p.nodes.filter((n) => n.key !== key);
@@ -597,6 +841,50 @@ export function StudioApp() {
     }
   };
 
+  // Canvas keyboard shortcuts (ignored while typing in inputs).
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      )
+        return;
+      const mod = ev.ctrlKey || ev.metaKey;
+      const key = ev.key.toLowerCase();
+      if (mod && key === "z" && !ev.shiftKey) {
+        ev.preventDefault();
+        undoGraph();
+      } else if (mod && (key === "y" || (key === "z" && ev.shiftKey))) {
+        ev.preventDefault();
+        redoGraph();
+      } else if (mod && key === "d") {
+        ev.preventDefault();
+        duplicateSelected();
+      } else if (mod && key === "c") {
+        copySelected();
+      } else if (mod && key === "v") {
+        pasteClipboard();
+      } else if (mod && key === "s") {
+        ev.preventDefault();
+        void saveProject();
+      } else if (mod && key === "a") {
+        ev.preventDefault();
+        if (store.project) {
+          store.selectedKeys = store.project.nodes.map((n) => n.key);
+          emit();
+        }
+      } else if (key === "delete" || key === "backspace") {
+        deleteSelection();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
   const previewFiles: string[] = [];
   if (selected) {
     if (selected.image_path) previewFiles.push(selected.image_path);
@@ -660,7 +948,7 @@ export function StudioApp() {
         }}
       >
         <div style={{ display: "flex", alignItems: "center", marginBottom: 10 }}>
-          <strong>创意工作台</strong>
+          <strong>创作工作台</strong>
           <button
             style={{ ...btn, marginLeft: "auto" }}
             onClick={() => void createProject()}
@@ -764,6 +1052,38 @@ export function StudioApp() {
               </button>
               <button
                 style={btn}
+                disabled={historyPast.length === 0}
+                title="Ctrl+Z"
+                onClick={undoGraph}
+              >
+                ↩ 撤销
+              </button>
+              <button
+                style={btn}
+                disabled={historyFuture.length === 0}
+                title="Ctrl+Shift+Z"
+                onClick={redoGraph}
+              >
+                ↪ 重做
+              </button>
+              <button
+                style={btn}
+                disabled={running || store.selectedKeys.length === 0}
+                title="Ctrl+D"
+                onClick={duplicateSelected}
+              >
+                复制节点
+              </button>
+              <button
+                style={btn}
+                onClick={() =>
+                  void reactFlow.fitView({ padding: 0.18, duration: 300 })
+                }
+              >
+                适应画布
+              </button>
+              <button
+                style={btn}
                 disabled={store.busy || running}
                 onClick={() => void saveProject()}
               >
@@ -833,20 +1153,71 @@ export function StudioApp() {
               onNodesChange={onNodesChange}
               onEdgesChange={onEdgesChange}
               onConnect={onConnect}
-              onNodeClick={(_, node) => {
+              isValidConnection={isValidConnection}
+              onNodeDragStart={() => pushHistory()}
+              onNodeClick={(ev, node) => {
                 store.selectedKey = node.id;
+                if (!ev.shiftKey) store.selectedKeys = [node.id];
                 emit();
               }}
               onPaneClick={() => {
                 store.selectedKey = null;
+                store.selectedKeys = [];
+                store.selectedEdgeKeys = [];
                 emit();
               }}
               deleteKeyCode={null}
+              snapToGrid
+              snapGrid={[16, 16]}
+              selectionOnDrag
+              panOnDrag={[1, 2]}
+              multiSelectionKeyCode="Shift"
+              minZoom={0.2}
+              maxZoom={2}
               fitView
+              fitViewOptions={{ padding: 0.18 }}
+              proOptions={{ hideAttribution: true }}
             >
-              <Background />
+              <Background variant={BackgroundVariant.Dots} gap={16} />
               <Controls />
-              <MiniMap />
+              <MiniMap
+                pannable
+                zoomable
+                nodeColor={(n) =>
+                  KIND_COLORS[(n.data as { node: StudioNodeData }).node.kind] ??
+                  "#9aa0a6"
+                }
+              />
+              <Panel
+                position="bottom-left"
+                style={{
+                  color: "#9aa0a6",
+                  fontSize: 11,
+                  background: "rgba(24,28,38,0.82)",
+                  borderRadius: 8,
+                  padding: "5px 9px",
+                }}
+              >
+                拖拽框选 · Shift 多选 · 中/右键平移 · Ctrl+Z 撤销 · Ctrl+D
+                复制 · Ctrl+C/V 拷贝粘贴 · Del 删除 · Ctrl+S 保存
+              </Panel>
+              {project.nodes.length === 0 ? (
+                <Panel
+                  position="top-center"
+                  style={{
+                    color: "#e8eaed",
+                    background: "rgba(24,28,38,0.92)",
+                    border: "1px solid rgba(255,255,255,0.16)",
+                    borderRadius: 12,
+                    padding: "14px 18px",
+                    textAlign: "center",
+                    lineHeight: 1.7,
+                  }}
+                >
+                  画布还是空的：上方选类型点「+ 节点」，或在群聊里让 AI
+                  生成工作流后点「生成到工作台」。
+                </Panel>
+              ) : null}
             </ReactFlow>
           ) : (
             <div style={{ padding: 24, color: "#9aa0a6" }}>
@@ -1106,5 +1477,13 @@ export function StudioApp() {
         </div>
       ) : null}
     </div>
+  );
+}
+
+export function StudioApp() {
+  return (
+    <ReactFlowProvider>
+      <StudioAppInner />
+    </ReactFlowProvider>
   );
 }

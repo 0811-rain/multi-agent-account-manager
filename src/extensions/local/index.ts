@@ -10,6 +10,7 @@ import {
   setStudioAccounts,
   setStudioToast,
 } from "./StudioApp";
+import socialExtension from "./social";
 
 const TAB_ID = "open-studio";
 
@@ -31,9 +32,7 @@ function syncContext(ctx: DesktopExtensionContext) {
 
 function mountIfNeeded(ctx: DesktopExtensionContext) {
   syncContext(ctx);
-  const container =
-    document.getElementById("open-studio-root") ??
-    document.getElementById("open-studio-split-root");
+  const container = document.getElementById("open-studio-root");
   if (!container) {
     if (root) {
       root.unmount();
@@ -71,10 +70,9 @@ const extension: DesktopExtension = {
         '<div style="padding:12px;color:#9aa0a6">创作工作台项目在画布区管理。</div>',
       renderStage: () =>
         '<div id="open-studio-root" style="height:100%;min-height:0"></div>',
-      // Split workspace: left AI chats + right creative studio canvas
-      // side by side, using the host split framework.
-      renderSplitStage: () =>
-        '<div id="open-studio-split-root" style="height:100%;min-height:0"></div>',
+      // NOTE: no renderSplitStage here. In the original app the
+      // split workspace is left AI / right social platforms; the
+      // creative studio is a separate full-width top tab.
       onPlusClick: (ctx) => {
         syncContext(ctx);
         ctx.setActiveTab(TAB_ID);
@@ -101,4 +99,4 @@ const extension: DesktopExtension = {
   },
 };
 
-export default extension;
+export default [extension, socialExtension];
