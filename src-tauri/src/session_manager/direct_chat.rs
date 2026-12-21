@@ -3654,6 +3654,128 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
 
+    // Placeholder confirmation card in direct chat: same in-place sync /
+    // dismiss semantics as the group card, never a dead button.
+    {
+      let placeholder = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .cue_direct_chats
+          .iter()
+          .find(|c| {
+            c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+              && c.account_uuid == uuid
+          })
+          .and_then(|c| {
+            c.messages
+              .iter()
+              .chain(c.archived_topics.iter().flat_map(|t| t.messages.iter()))
+              .find(|m| m.id == msg_id && m.role == "assistant")
+              .and_then(|m| m.pending_approval.clone())
+              .filter(|ap| ap.provider == crate::protocol_muse::MUSE_PENDING_SYNC_PROVIDER)
+          })
+      };
+      if let Some(placeholder_ap) = placeholder {
+        let apply_pending = |mgr: &Arc<Self>,
+                             app: &AppHandle,
+                             new_pending: Option<DirectApprovalRequest>,
+                             status: GroupReplyStatus| {
+          let mgr = Arc::clone(mgr);
+          let app = app.clone();
+          let key = key.clone();
+          let uuid = uuid.clone();
+          let msg_id = msg_id.to_string();
+          async move {
+            let snap = {
+              let mut locked = mgr.inner.lock().await;
+              if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+                c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+                  && c.account_uuid == uuid
+              }) {
+                let mut apply = |messages: &mut Vec<GroupChatMessage>| {
+                  if let Some(m) = messages
+                    .iter_mut()
+                    .find(|m| m.id == msg_id && m.role == "assistant")
+                  {
+                    m.pending_approval = new_pending.clone();
+                    m.status = status;
+                    m.error = None;
+                  }
+                };
+                apply(&mut chat.messages);
+                for topic in chat.archived_topics.iter_mut() {
+                  apply(&mut topic.messages);
+                }
+              }
+              let _ = locked.persist();
+              Self::snapshot_from_locked(&locked)
+            };
+            mgr.emit_snapshot(&app, &snap);
+          }
+        };
+        if clean_decision == crate::protocol_muse::MUSE_PENDING_DISMISS_DECISION {
+          apply_pending(self, app, None, GroupReplyStatus::Done).await;
+          return Ok(self.get_snapshot().await);
+        }
+        if clean_decision == crate::protocol_muse::MUSE_PENDING_SYNC_DECISION {
+          let proxy_url = {
+            let locked = self.inner.lock().await;
+            locked
+              .store
+              .accounts
+              .iter()
+              .find(|a| a.provider_id == key.provider_id && a.uuid == uuid)
+              .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok())
+              .flatten()
+          };
+          let cookie_header = self
+            .read_protocol_cookie_header_for_key(app, &key)
+            .await
+            .unwrap_or_default();
+          let fetched = crate::protocol_muse::fetch_pending_approval_for_sync(
+            proxy_url.as_ref(),
+            &cookie_header,
+            placeholder_ap.conversation_id.as_deref(),
+          )
+          .await;
+          match fetched {
+            Ok(Some(real))
+              if real.provider != crate::protocol_muse::MUSE_PENDING_SYNC_PROVIDER =>
+            {
+              apply_pending(
+                self,
+                app,
+                Some(real),
+                GroupReplyStatus::WaitingApproval,
+              )
+              .await;
+            }
+            other => {
+              if let Err(err) = &other {
+                eprintln!("[direct-approval-sync] manual sync failed (card kept): {err}");
+              }
+              let mut kept = placeholder_ap.clone();
+              if !kept.summary.contains("已刷新") {
+                kept.summary =
+                  format!("{}（已刷新，确认卡仍在同步）", kept.summary);
+              }
+              apply_pending(
+                self,
+                app,
+                Some(kept),
+                GroupReplyStatus::WaitingApproval,
+              )
+              .await;
+            }
+          }
+          return Ok(self.get_snapshot().await);
+        }
+        return Err("确认卡同步中，请点「同步确认卡」刷新后再确认".to_string());
+      }
+    }
+
+
     let precheck_remote = if provider_id.is_external() {
       let locked = self.inner.lock().await;
       locked
@@ -4155,6 +4277,136 @@ impl SessionManager {
       return Err("审批决策参数不能为空".to_string());
     }
 
+    // In-group placeholder confirmation card (approval object not yet
+    // registered): 同步确认卡 re-fetches and fills the real card in the
+    // same group message; 确认已处理 dismisses it. Neither path leaves
+    // the group or marks the turn blocked.
+    {
+      let placeholder = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .group_chats
+          .iter()
+          .find(|g| g.id == group_id)
+          .and_then(|g| {
+            g.messages
+              .iter()
+              .find(|m| m.id == msg_id && m.role == "assistant")
+              .and_then(|m| {
+                m.pending_approval.as_ref().and_then(|ap| {
+                  if ap.provider == crate::protocol_muse::MUSE_PENDING_SYNC_PROVIDER {
+                    let bound = g
+                      .thread_bindings
+                      .iter()
+                      .find(|tb| Some(&tb.member) == m.sender.as_ref())
+                      .map(|tb| tb.thread_url.clone());
+                    Some((ap.clone(), m.sender.clone(), bound))
+                  } else {
+                    None
+                  }
+                })
+              })
+          })
+      };
+      if let Some((placeholder_ap, sender_key, bound_thread)) = placeholder {
+        if clean_decision == crate::protocol_muse::MUSE_PENDING_DISMISS_DECISION {
+          self
+            .update_group_message_approval_state(
+              app,
+              &group_id,
+              &msg_id,
+              GroupReplyStatus::Done,
+              None,
+              Some(None),
+              Some(None),
+              true,
+            )
+            .await;
+          return Ok(self.get_snapshot().await);
+        }
+        if clean_decision == crate::protocol_muse::MUSE_PENDING_SYNC_DECISION {
+          let Some(member_key) = sender_key else {
+            return Err("找不到该消息对应的成员".to_string());
+          };
+          let proxy_url = {
+            let locked = self.inner.lock().await;
+            Self::find_group_member_account_locked(&locked, &member_key)
+              .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok())
+              .flatten()
+          };
+          let cookie_header = self
+            .read_protocol_cookie_header_for_key(app, &base_account_key(&member_key))
+            .await
+            .unwrap_or_default();
+          let session_id = placeholder_ap.conversation_id.clone().or_else(|| {
+            bound_thread
+              .as_deref()
+              .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+          });
+          let fetched = crate::protocol_muse::fetch_pending_approval_for_sync(
+            proxy_url.as_ref(),
+            &cookie_header,
+            session_id.as_deref(),
+          )
+          .await;
+          match fetched {
+            Ok(Some(real))
+              if real.provider != crate::protocol_muse::MUSE_PENDING_SYNC_PROVIDER =>
+            {
+              self
+                .update_group_message_approval_state(
+                  app,
+                  &group_id,
+                  &msg_id,
+                  GroupReplyStatus::WaitingApproval,
+                  None,
+                  Some(None),
+                  Some(Some(real)),
+                  true,
+                )
+                .await;
+            }
+            other => {
+              if let Err(err) = &other {
+                eprintln!("[group-approval-sync] manual sync failed (card kept): {err}");
+              }
+              let mut kept = placeholder_ap.clone();
+              if !kept.summary.contains("已刷新") {
+                kept.summary = format!(
+                  "{}（已刷新，确认卡仍在同步，后台会继续填充）",
+                  kept.summary
+                );
+              }
+              self
+                .update_group_message_approval_state(
+                  app,
+                  &group_id,
+                  &msg_id,
+                  GroupReplyStatus::WaitingApproval,
+                  None,
+                  Some(None),
+                  Some(Some(kept)),
+                  true,
+                )
+                .await;
+              self.spawn_group_pending_sync_watcher(
+                app.clone(),
+                group_id.clone(),
+                msg_id.clone(),
+                proxy_url.clone(),
+                cookie_header.clone(),
+                session_id.clone(),
+              );
+            }
+          }
+          return Ok(self.get_snapshot().await);
+        }
+        return Err("确认卡同步中，请点「同步确认卡」刷新后再确认".to_string());
+      }
+    }
+
+
     let (
       approval,
       member_key,
@@ -4445,7 +4697,8 @@ impl SessionManager {
           approval.message_revision,
           approval.allow_always_scope.as_deref(),
           Some(prog_tx.clone()),
-          !is_negative_approval_decision(&clean_decision),
+          // Subsequent approvals in a group task also confirm in-group.
+          false,
         ))
         .await
       } else {
@@ -4458,7 +4711,8 @@ impl SessionManager {
         &cookie_header,
         bound_thread_url.as_deref(),
         &mgr.auto_approve,
-        !is_negative_approval_decision(&clean_decision),
+        // Group confirmations are never auto-approved.
+        false,
         initial_outcome,
         Some(prog_tx),
       ))

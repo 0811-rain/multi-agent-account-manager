@@ -1553,8 +1553,11 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
+    // Group tasks always confirm in-group: the global auto-approve
+    // setting must never decide a group approval for the user.
+    let group_auto_disabled = AtomicBool::new(false);
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
-      enabled: &self.auto_approve,
+      enabled: &group_auto_disabled,
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
@@ -1659,11 +1662,10 @@ impl SessionManager {
           }
         }
         let now = now_ms();
-        let (targets, pending_group_approvals, pending_direct_approvals, resolving_muse_accounts) = {
+        let (targets, pending_direct_approvals, resolving_muse_accounts) = {
           let locked = mgr.inner.lock().await;
           let mut seen = HashSet::new();
           let mut out: Vec<(AccountKey, Option<Url>)> = Vec::new();
-          let mut group_ap: Vec<(String, String, String, String)> = Vec::new();
           let mut direct_ap: Vec<(ProviderId, String, String, String, String)> = Vec::new();
           let mut resolving_muse: HashSet<AccountKey> = mgr
             .in_flight_protocol_muse
@@ -1730,6 +1732,11 @@ impl SessionManager {
             cnts.insert(mid.to_string(), used + 1);
             true
           };
+          // Group approvals are NEVER auto-resolved here: every group
+          // confirmation waits for the user's in-group 同意/否定 click,
+          // regardless of the global auto-approve setting. We only mark
+          // those accounts as busy so the poll-decide pass below cannot
+          // decide their pending approvals behind the group's back.
           for g in &locked.store.group_chats {
             for m in &g.messages {
               if m.status != GroupReplyStatus::WaitingApproval {
@@ -1738,20 +1745,20 @@ impl SessionManager {
               let (Some(sender_key), Some(ap)) = (m.sender.as_ref(), m.pending_approval.as_ref()) else {
                 continue;
               };
-              let ap_prov = ap.provider.trim();
-              if ap_prov != "muse" && ap_prov != "hark" {
-                continue;
-              }
-              if sender_key.provider_id.is_muse() && ap_prov == "muse" {
+              if sender_key.provider_id.is_muse()
+                && matches!(
+                  ap.provider.trim(),
+                  "muse" | crate::protocol_muse::MUSE_PENDING_SYNC_PROVIDER
+                )
+              {
                 resolving_muse.insert(base_account_key(sender_key));
               }
-              if sender_key.provider_id.is_muse() || sender_key.provider_id.is_hark() {
-                if let Some(decision) = pick_protocol_auto_approve_decision(&sender_key.provider_id, ap) {
-                  if can_trigger_msg(&m.id, &ap.approval_id) {
-                    group_ap.push((g.id.clone(), m.id.clone(), ap.approval_id.clone(), decision));
-                  }
-                }
-              }
+            }
+          }
+          #[cfg(desktop)]
+          for k in locked.in_flight_group_members.keys() {
+            if k.provider_id.is_muse() {
+              resolving_muse.insert(base_account_key(k));
             }
           }
           for c in &locked.store.cue_direct_chats {
@@ -1783,25 +1790,9 @@ impl SessionManager {
               }
             }
           }
-          (out, group_ap, direct_ap, resolving_muse)
+          (out, direct_ap, resolving_muse)
         };
 
-        for (gid, mid, aid, decision) in pending_group_approvals {
-          let mgr_g = Arc::clone(&mgr);
-          let app_g = app.clone();
-          let trig_g = Arc::clone(&triggered_waiting);
-          tauri::async_runtime::spawn(async move {
-            if mgr_g
-              .resolve_group_approval(&app_g, gid, mid.clone(), decision, None)
-              .await
-              .is_err()
-            {
-              if let Ok(mut trig) = trig_g.lock() {
-                trig.remove(&(mid, aid));
-              }
-            }
-          });
-        }
         for (pid, uuid, mid, aid, decision) in pending_direct_approvals {
           let mgr_d = Arc::clone(&mgr);
           let app_d = app.clone();

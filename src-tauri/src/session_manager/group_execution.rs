@@ -1,6 +1,80 @@
 use super::*;
 
 impl SessionManager {
+  /// Background-fill an in-group placeholder confirmation card
+  /// (provider=muse_pending_sync): poll /approvals until the real
+  /// approval registers, then swap it into the same group message so
+  /// the user confirms with 同意/否定 in-group. Stops when the message
+  /// leaves waiting_approval or the placeholder was replaced/dismissed.
+  pub(super) fn spawn_group_pending_sync_watcher(
+    self: &Arc<Self>,
+    app: AppHandle,
+    group_id: String,
+    msg_id: String,
+    proxy_url: Option<Url>,
+    cookie_header: String,
+    session_id: Option<String>,
+  ) {
+    let mgr = Arc::clone(self);
+    tauri::async_runtime::spawn(async move {
+      for _ in 0..120 {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let still_placeholder = {
+          let locked = mgr.inner.lock().await;
+          locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == group_id)
+            .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+            .is_some_and(|m| {
+              m.status == GroupReplyStatus::WaitingApproval
+                && m.pending_approval
+                  .as_ref()
+                  .is_some_and(|ap| ap.provider == crate::protocol_muse::MUSE_PENDING_SYNC_PROVIDER)
+            })
+        };
+        if !still_placeholder {
+          return;
+        }
+        match crate::protocol_muse::fetch_pending_approval_for_sync(
+          proxy_url.as_ref(),
+          &cookie_header,
+          session_id.as_deref(),
+        )
+        .await
+        {
+          Ok(Some(real)) if real.provider != crate::protocol_muse::MUSE_PENDING_SYNC_PROVIDER => {
+            eprintln!(
+              "[group-approval-sync] filled placeholder group={} msg={} aid={}",
+              group_id, msg_id, real.approval_id
+            );
+            mgr.update_group_message_approval_state(
+              &app,
+              &group_id,
+              &msg_id,
+              GroupReplyStatus::WaitingApproval,
+              None,
+              Some(None),
+              Some(Some(real)),
+              true,
+            )
+            .await;
+            return;
+          }
+          Ok(_) => {}
+          Err(err) => {
+            eprintln!("[group-approval-sync] poll failed (will retry): {err}");
+          }
+        }
+      }
+      eprintln!(
+        "[group-approval-sync] placeholder still unfilled after polling group={} msg={}; card remains in-group for manual 同步确认卡",
+        group_id, msg_id
+      );
+    });
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn try_protocol_member_turn(
     self: &Arc<Self>,
@@ -514,13 +588,15 @@ impl SessionManager {
       initial_outcome = attempt_outcome;
       break;
     }
+    // Group tasks confirm in-group only: never auto-approve here, even
+    // when the global auto-approve setting is on.
     let outcome = Box::pin(auto_resolve_protocol_approvals(
       &member_key.provider_id,
       proxy_url.as_ref(),
       &cookie_header,
       bound_thread_url.as_deref(),
       &self.auto_approve,
-      true,
+      false,
       initial_outcome,
       Some(prog_tx),
     ))
@@ -734,6 +810,13 @@ impl SessionManager {
         } else {
           Some(partial_text)
         };
+        let is_placeholder =
+          approval.provider == crate::protocol_muse::MUSE_PENDING_SYNC_PROVIDER;
+        let placeholder_session = approval.conversation_id.clone().or_else(|| {
+          bound_thread_url
+            .as_deref()
+            .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+        });
         self
           .update_group_message_approval_state(
             app,
@@ -746,6 +829,16 @@ impl SessionManager {
             true,
           )
           .await;
+        if is_placeholder {
+          self.spawn_group_pending_sync_watcher(
+            app.clone(),
+            group_id.to_string(),
+            msg_id.to_string(),
+            proxy_url.clone(),
+            cookie_header.clone(),
+            placeholder_session,
+          );
+        }
         Some(None)
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(reason) => {

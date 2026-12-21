@@ -1799,6 +1799,19 @@ impl MuseNoiseConn {
   }
 
   async fn fetch_all_pending_approvals(&mut self) -> Vec<DirectApprovalRequest> {
+    self
+      .fetch_all_pending_approvals_result()
+      .await
+      .unwrap_or_default()
+  }
+
+  /// Like `fetch_all_pending_approvals`, but distinguishes a failed
+  /// GET /approvals from a genuinely empty pending list. The approval
+  /// bridge relies on this: a transport/HTTP failure must be retried,
+  /// never misread as "the approval card was not exposed".
+  async fn fetch_all_pending_approvals_result(
+    &mut self,
+  ) -> Result<Vec<DirectApprovalRequest>, String> {
     Box::pin(async move {
       let val = match self
         .unary_json(SERVICE_SENTINEL, "GET", "/approvals", &[], Duration::from_secs(8))
@@ -1807,14 +1820,14 @@ impl MuseNoiseConn {
         Ok((status, val)) if (200..300).contains(&status) => val,
         Ok((status, val)) => {
           eprintln!("[muse-approval] GET /approvals HTTP {}: {}", status, val);
-          return Vec::new();
+          return Err(format!("GET /approvals HTTP {status}"));
         }
         Err(err) => {
           eprintln!("[muse-approval] GET /approvals err: {}", err);
-          return Vec::new();
+          return Err(format!("GET /approvals failed: {err}"));
         }
       };
-      parse_muse_pending_approvals_value(&val)
+      Ok(parse_muse_pending_approvals_value(&val))
     })
     .await
   }
@@ -4466,6 +4479,42 @@ fn muse_parse_json_or_clone(v: &Value) -> Option<Value> {
     .and_then(|s| serde_json::from_str::<Value>(s).ok())
 }
 
+/// Extract clickable option labels from a widget payload, whatever the
+/// exact kind string is. Group tasks must surface every choice card as
+/// in-group buttons, so this intentionally accepts the common container
+/// keys (`options`/`choices`/`buttons`/`quick_replies`) on both the data
+/// object and the payload, with string or label-object items.
+fn muse_extract_widget_options(data_val: &Value, payload: &Value) -> Vec<String> {
+  for container in [data_val, payload] {
+    for key in ["options", "choices", "buttons", "quick_replies", "quickReplies", "actions"] {
+      let Some(arr) = container.get(key).and_then(Value::as_array) else {
+        continue;
+      };
+      let mut opts = Vec::new();
+      let mut seen = HashSet::new();
+      for item in arr {
+        let label = item
+          .as_str()
+          .or_else(|| item.get("label").and_then(Value::as_str))
+          .or_else(|| item.get("text").and_then(Value::as_str))
+          .or_else(|| item.get("title").and_then(Value::as_str))
+          .or_else(|| item.get("value").and_then(Value::as_str))
+          .or_else(|| item.get("name").and_then(Value::as_str));
+        if let Some(raw) = label {
+          let clean = muse_clean_single_line(raw);
+          if !clean.is_empty() && seen.insert(clean.clone()) {
+            opts.push(clean);
+          }
+        }
+      }
+      if !opts.is_empty() {
+        return opts;
+      }
+    }
+  }
+  Vec::new()
+}
+
 fn parse_muse_widget_entry(entry: &Value) -> Option<(String, MuseWidgetReplacement)> {
   let payload = entry.get("payload").filter(|v| v.is_object()).unwrap_or(entry);
   let widget_id = [
@@ -4496,34 +4545,110 @@ fn parse_muse_widget_entry(entry: &Value) -> Option<(String, MuseWidgetReplaceme
     .map(|s| s.trim().to_ascii_lowercase())
     .unwrap_or_default();
 
-  if matches!(kind.as_str(), "option" | "options" | "choice" | "choices" | "quick_reply" | "quick_replies") {
-    let opt_arr = data_val
-      .get("options")
-      .or_else(|| data_val.get("choices"))
-      .or_else(|| data_val.get("buttons"))
-      .or_else(|| data_val.get("items"))
-      .and_then(Value::as_array);
-    if let Some(arr) = opt_arr {
-      let mut opts = Vec::new();
-      let mut seen = HashSet::new();
-      for item in arr {
-        let label = item
-          .as_str()
-          .or_else(|| item.get("label").and_then(Value::as_str))
-          .or_else(|| item.get("text").and_then(Value::as_str))
-          .or_else(|| item.get("title").and_then(Value::as_str))
-          .or_else(|| item.get("value").and_then(Value::as_str));
-        if let Some(raw) = label {
-          let clean = muse_clean_single_line(raw);
-          if !clean.is_empty() && seen.insert(clean.clone()) {
-            opts.push(clean);
+  // Choice/confirmation cards: known kinds, any kind that smells like a
+  // choice, or any widget carrying a generic options array. All become
+  // clickable in-group buttons; none may silently disappear.
+  let kind_is_choice = matches!(
+    kind.as_str(),
+    "option"
+      | "options"
+      | "choice"
+      | "choices"
+      | "quick_reply"
+      | "quick_replies"
+      | "select"
+      | "picker"
+      | "single_choice"
+      | "multi_choice"
+      | "confirm"
+      | "confirmation"
+      | "approval"
+      | "action_card"
+      | "quick_action"
+      | "quick_actions"
+  ) || kind.contains("option")
+    || kind.contains("choice")
+    || kind.contains("confirm")
+    || kind.contains("approval");
+  if kind_is_choice {
+    let mut opts = muse_extract_widget_options(&data_val, payload);
+    if opts.is_empty() {
+      if let Some(arr) = data_val.get("items").and_then(Value::as_array) {
+        let mut seen = HashSet::new();
+        for item in arr {
+          let label = item
+            .as_str()
+            .or_else(|| item.get("label").and_then(Value::as_str))
+            .or_else(|| item.get("text").and_then(Value::as_str))
+            .or_else(|| item.get("title").and_then(Value::as_str))
+            .or_else(|| item.get("value").and_then(Value::as_str));
+          if let Some(raw) = label {
+            let clean = muse_clean_single_line(raw);
+            if !clean.is_empty() && seen.insert(clean.clone()) {
+              opts.push(clean);
+            }
           }
         }
       }
-      if !opts.is_empty() {
-        return Some((widget_id, MuseWidgetReplacement::Options(opts)));
-      }
     }
+    if !opts.is_empty() {
+      return Some((widget_id, MuseWidgetReplacement::Options(opts)));
+    }
+  } else if !matches!(kind.as_str(), "idea" | "idea_group" | "generic_list" | "image_options") {
+    let opts = muse_extract_widget_options(&data_val, payload);
+    if !opts.is_empty() {
+      return Some((widget_id, MuseWidgetReplacement::Options(opts)));
+    }
+  }
+
+  // Input cards: surface a visible in-group prompt instead of dropping
+  // the widget. Secrets never go through group message text; password /
+  // credential cards point at the secure in-group input that the native
+  // approval flow provides (inputMode=password, not saved to history).
+  let kind_is_input = matches!(
+    kind.as_str(),
+    "input"
+      | "text_input"
+      | "form"
+      | "credential"
+      | "credentials"
+      | "login"
+      | "password"
+      | "name_picker"
+      | "connect"
+      | "connection"
+  ) || kind.contains("input")
+    || kind.contains("credential")
+    || kind.contains("password");
+  if kind_is_input {
+    let prompt = [
+      data_val.get("prompt"),
+      data_val.get("title"),
+      data_val.get("label"),
+      data_val.get("placeholder"),
+      payload.get("display_text"),
+      entry.get("display_text"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+    .unwrap_or("Muse 需要你提供信息才能继续");
+    let secret = kind.contains("password")
+      || kind.contains("credential")
+      || kind == "login"
+      || data_val
+        .get("input_mode")
+        .or_else(|| data_val.get("inputMode"))
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("password"));
+    let notice = if secret {
+      format!(
+        "【需要授权】{prompt}\n这是凭据类确认：请使用群内出现的安全输入框填写（不会保存到聊天记录），不要在群消息里明文发送密码或验证码；若安全输入框未出现，点击「同步确认卡」或在群里回复说明。"
+      )
+    } else {
+      format!("【需要输入】{prompt}\n请直接在群里回复所需内容，确认后继续执行。")
+    };
+    return Some((widget_id, MuseWidgetReplacement::Text(notice)));
   }
 
   if kind == "image_options" {
@@ -4643,7 +4768,17 @@ fn parse_muse_widget_entry(entry: &Value) -> Option<(String, MuseWidgetReplaceme
   }
 
   if !kind.is_empty() || payload.get("widget_id").is_some() || entry.get("widget_id").is_some() {
-    return Some((widget_id, MuseWidgetReplacement::Empty));
+    // Never let an interactive card vanish silently in the group: show a
+    // visible placeholder so the user can still answer in-group. A later
+    // richer presentation for the same widget id replaces this notice
+    // (Text -> Options upgrade in collect_muse_widgets_from_value).
+    let kind_label = if kind.is_empty() { "unknown" } else { kind.as_str() };
+    return Some((
+      widget_id,
+      MuseWidgetReplacement::Text(format!(
+        "【交互卡】Muse 发送了一张交互确认卡（类型：{kind_label}），群内暂未解析出可点选项。请直接在群里回复你的选择或「同意 / 否定」，执行者会按你的回复继续。"
+      )),
+    ));
   }
   None
 }
@@ -4655,15 +4790,42 @@ fn collect_muse_widgets_from_value(
   let mut changed = false;
   let mut insert_one = |candidate: &Value| {
     if let Some((wid, rep)) = parse_muse_widget_entry(candidate) {
-      let replace = match out.get(&wid) {
-        None => true,
-        Some(MuseWidgetReplacement::Empty) => !matches!(rep, MuseWidgetReplacement::Empty),
-        Some(MuseWidgetReplacement::Text(_)) => matches!(rep, MuseWidgetReplacement::Options(_)),
-        Some(MuseWidgetReplacement::Options(_)) => false,
-      };
-      if replace {
-        out.insert(wid, rep);
-        changed = true;
+      // Register every id alias the presentation carries: the
+      // [[hatch_widget:<id>]] token in reply text does not always use
+      // the same field (widget_id vs presentation_id vs id), and a
+      // mismatch used to make the card disappear from the group.
+      let cand_payload = candidate
+        .get("payload")
+        .filter(|v| v.is_object())
+        .unwrap_or(candidate);
+      let mut ids = vec![wid];
+      for container in [cand_payload, candidate] {
+        for key in ["widget_id", "presentation_id", "id", "message_id"] {
+          if let Some(id) = container
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+          {
+            if !ids.iter().any(|existing| existing == id) {
+              ids.push(id.to_string());
+            }
+          }
+        }
+      }
+      for id in ids {
+        let replace = match out.get(&id) {
+          None => true,
+          Some(MuseWidgetReplacement::Empty) => !matches!(rep, MuseWidgetReplacement::Empty),
+          Some(MuseWidgetReplacement::Text(_)) => {
+            matches!(rep, MuseWidgetReplacement::Options(_))
+          }
+          Some(MuseWidgetReplacement::Options(_)) => false,
+        };
+        if replace {
+          out.insert(id, rep.clone());
+          changed = true;
+        }
       }
     }
   };
@@ -5930,9 +6092,11 @@ async fn process_muse_event_line(
       None
     }
     "delta.presentation" => {
+      // Collect sub-agent cards too: a choice/confirmation card raised by
+      // a sub-task still has to be answerable in the group.
+      collect_muse_widgets_from_value(&ev, &mut state.widgets);
+      collect_muse_widgets_from_value(payload, &mut state.widgets);
       if !is_subagent {
-        collect_muse_widgets_from_value(&ev, &mut state.widgets);
-        collect_muse_widgets_from_value(payload, &mut state.widgets);
         refresh_muse_reply_widgets(state, progress_tx);
       }
       let extra_cands = collect_muse_media_candidates(&ev);
@@ -6936,7 +7100,9 @@ async fn stream_muse_reply_core_ext(
             let _ =
               try_recover_muse_reply_from_history(conn, proxy_url, cookie_header, &mut state).await;
             if muse_state_has_output(&state) {
-              state.saw_unmatched_approval_signal = false;
+              // Keep saw_unmatched_approval_signal: recovered partial text
+              // does not resolve a pending confirmation. The tail check
+              // will surface the real card or the in-group placeholder.
               if let Some(ref tx) = progress_tx {
                 let _ = tx.send(state.reply_text.clone());
               }
@@ -7007,6 +7173,11 @@ async fn stream_muse_reply_core_ext(
             }
             continue;
           }
+          if state.saw_unmatched_approval_signal {
+            // Do not finish Ok and drop the confirmation: fall through to
+            // the tail check (extended retry, then in-group placeholder).
+            break;
+          }
           finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
           eprintln!(
             "[muse-stream] exit reason=quiet_timeout elapsed={}s bubbles={} text_len={} media={}",
@@ -7051,6 +7222,9 @@ async fn stream_muse_reply_core_ext(
                 return (res, state.captured_candidates);
               }
               continue;
+            }
+            if state.saw_unmatched_approval_signal && muse_state_has_output(&state) {
+              break;
             }
             if muse_can_arm_settle(&state) {
               finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
@@ -7451,11 +7625,11 @@ async fn stream_muse_reply_core_ext(
   break 'stream_wait;
   }
 
-  // Final check before declaring an unmatched approval: the approval may
-  // have registered late or under a sub-task conversation. If one is
-  // found, hand it to the normal approval flow (user decides when
-  // auto-approve is off) instead of reporting the turn as blocked.
-  if state.saw_unmatched_approval_signal && !muse_state_has_output(&state) {
+  // Final check for an unmatched approval signal, whether or not the
+  // turn already produced partial text: the approval may have registered
+  // late or under a sub-task conversation. Partial text must never cause
+  // the confirmation card to be silently dropped.
+  if state.saw_unmatched_approval_signal {
     if let Some(approval) = fetch_matching_pending_approval_with_retry(
       conn,
       &ignored_approval_ids,
@@ -7483,7 +7657,32 @@ async fn stream_muse_reply_core_ext(
     }
   }
 
-  if muse_state_has_output(&state) {
+  if state.saw_unmatched_approval_signal {
+    // Approval signal seen but the object still has not registered after
+    // the extended retry window. Do NOT declare the turn blocked and do
+    // NOT send the user to the account window: hand the group a
+    // waiting_approval placeholder card that background polling (or the
+    // 同步确认卡 button) fills with the real approval once it appears.
+    eprintln!(
+      "[muse-stream] exit reason=unmatched_approval_placeholder elapsed={}s text_len={}",
+      started_at.elapsed().as_secs(),
+      state.reply_text.len()
+    );
+    let thread_url = state
+      .session_id
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(format_muse_session_thread_url);
+    (
+      ProtocolOutcome::NeedsApproval {
+        partial_text: state.reply_text.clone(),
+        thread_url,
+        approval: muse_pending_sync_approval(state.session_id.as_deref()),
+      },
+      state.captured_candidates,
+    )
+  } else if muse_state_has_output(&state) {
     finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
     eprintln!(
       "[muse-stream] exit reason=loop_end elapsed={}s bubbles={} text_len={} media={}",
@@ -7507,18 +7706,6 @@ async fn stream_muse_reply_core_ext(
         media: Vec::new(),
         thread_url: None,
       }),
-      state.captured_candidates,
-    )
-  } else if state.saw_unmatched_approval_signal {
-    eprintln!(
-      "[muse-stream] exit reason=unmatched_approval elapsed={}s",
-      started_at.elapsed().as_secs()
-    );
-    (
-      ProtocolOutcome::FallbackWebView(
-        "Muse 触发了未暴露到原生审批接口的交互确认卡，请打开该 Muse 账号窗口完成确认后点击「同步回复」"
-          .to_string(),
-      ),
       state.captured_candidates,
     )
   } else {
@@ -7559,69 +7746,112 @@ async fn fetch_matching_pending_approval_strict(
     })
 }
 
+/// Pure approval matching, tiered so a group confirmation card is never
+/// lost to an over-strict filter:
+///   1. exact conversation match
+///   2. no conversation id, created during this turn
+///   3. other conversation (sub-task/tool), created during this turn
+///   4. baseline approval (already pending before this turn) — only as a
+///      last resort when `allow_baseline_fallback` is set, i.e. after an
+///      explicit approval signal and fresh candidates came up empty.
+///      The card shows its summary and the user decides in-group, so
+///      surfacing it cannot silently approve the wrong action.
+/// Studio manual approvals are always excluded (they have their own UI).
+fn pick_matching_pending_approval(
+  all: &[DirectApprovalRequest],
+  ignored_ids: &HashSet<String>,
+  baseline_other_ids: &HashSet<String>,
+  session_id: Option<&str>,
+  allow_baseline_fallback: bool,
+) -> Option<DirectApprovalRequest> {
+  let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+  let candidates: Vec<&DirectApprovalRequest> = all
+    .iter()
+    .filter(|req| !ignored_ids.contains(&req.approval_id))
+    .filter(|req| {
+      !crate::extensions::is_studio_manual_approval(
+        &req.approval_id,
+        req.conversation_id.as_deref(),
+      )
+    })
+    .collect();
+  if candidates.is_empty() {
+    return None;
+  }
+  fn conv_of<'a>(req: &'a DirectApprovalRequest) -> Option<&'a str> {
+    req
+      .conversation_id
+      .as_deref()
+      .map(str::trim)
+      .filter(|c| !c.is_empty())
+  }
+  if let Some(sid) = clean_sid {
+    if let Some(exact) = candidates.iter().find(|req| conv_of(req) == Some(sid)) {
+      return Some((*exact).clone());
+    }
+    if let Some(empty_conv) = candidates.iter().find(|req| {
+      conv_of(req).is_none() && !baseline_other_ids.contains(&req.approval_id)
+    }) {
+      return Some((*empty_conv).clone());
+    }
+  }
+  if let Some(fresh) = candidates
+    .iter()
+    .find(|req| !baseline_other_ids.contains(&req.approval_id))
+  {
+    return Some((*fresh).clone());
+  }
+  if allow_baseline_fallback {
+    if let Some(baseline) = candidates.first() {
+      let mut req = (*baseline).clone();
+      if !req.summary.contains("任务开始前已待确认") {
+        req.summary = format!("{}（任务开始前已待确认，请核对摘要后决定）", req.summary);
+      }
+      return Some(req);
+    }
+  }
+  None
+}
+
+async fn fetch_matching_pending_approval_ext(
+  conn: &mut MuseNoiseConn,
+  ignored_ids: &HashSet<String>,
+  baseline_other_ids: &HashSet<String>,
+  session_id: Option<&str>,
+  allow_baseline_fallback: bool,
+) -> Option<DirectApprovalRequest> {
+  match conn.fetch_all_pending_approvals_result().await {
+    Ok(all) => pick_matching_pending_approval(
+      &all,
+      ignored_ids,
+      baseline_other_ids,
+      session_id,
+      allow_baseline_fallback,
+    ),
+    Err(err) => {
+      // A failed GET /approvals is not "no approval": log distinctly so
+      // retry loops keep polling instead of declaring the card blocked.
+      eprintln!("[muse-approval] pending fetch failed, will retry: {err}");
+      None
+    }
+  }
+}
+
 async fn fetch_matching_pending_approval(
   conn: &mut MuseNoiseConn,
   ignored_ids: &HashSet<String>,
   baseline_other_ids: &HashSet<String>,
   session_id: Option<&str>,
 ) -> Option<DirectApprovalRequest> {
-  let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
-  let all: Vec<DirectApprovalRequest> = conn
-    .fetch_all_pending_approvals()
+  fetch_matching_pending_approval_ext(conn, ignored_ids, baseline_other_ids, session_id, false)
     .await
-    .into_iter()
-    .filter(|req| !ignored_ids.contains(&req.approval_id))
-    .collect();
-  if all.is_empty() {
-    return None;
-  }
-  if let Some(sid) = clean_sid {
-    if let Some(exact) = all.iter().find(|req| {
-      req
-        .conversation_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        == Some(sid)
-    }) {
-      return Some(exact.clone());
-    }
-    if let Some(empty_conv) = all.iter().find(|req| {
-      req
-        .conversation_id
-        .as_deref()
-        .map(str::trim)
-        .is_none_or(|c| c.is_empty())
-        && !baseline_other_ids.contains(&req.approval_id)
-        && !crate::extensions::is_studio_manual_approval(
-          &req.approval_id,
-          req.conversation_id.as_deref(),
-        )
-    }) {
-      return Some(empty_conv.clone());
-    }
-    // Fallback: approvals created during this turn by sub-tasks/tools may
-    // carry a different conversation_id. baseline_other_ids already
-    // excludes approvals that existed before this turn started, and
-    // try_handle_muse_approval still surfaces the decision to the user
-    // when auto-approve is off, so accepting any new approval is safe.
-    all.into_iter().find(|req| {
-      !baseline_other_ids.contains(&req.approval_id)
-        && !crate::extensions::is_studio_manual_approval(
-          &req.approval_id,
-          req.conversation_id.as_deref(),
-        )
-    })
-  } else {
-    all.into_iter().find(|req| {
-      !baseline_other_ids.contains(&req.approval_id)
-        && !crate::extensions::is_studio_manual_approval(
-          &req.approval_id,
-          req.conversation_id.as_deref(),
-        )
-    })
-  }
 }
+
+/// Retry schedule covering late approval registration (~14.7s total).
+/// Baseline fallback is enabled from the second retry onward: fresh
+/// approvals get first chance, pre-existing ones are only surfaced when
+/// an approval signal was seen and nothing fresh registered.
+const APPROVAL_RETRY_DELAYS_MS: [u64; 6] = [350, 650, 1200, 2500, 4000, 6000];
 
 async fn fetch_matching_pending_approval_with_retry(
   conn: &mut MuseNoiseConn,
@@ -7634,15 +7864,84 @@ async fn fetch_matching_pending_approval_with_retry(
   {
     return Some(ap);
   }
-  for delay_ms in [350u64, 650u64, 1200u64, 2500u64] {
-    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+  for (idx, delay_ms) in APPROVAL_RETRY_DELAYS_MS.iter().enumerate() {
+    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
     if let Some(ap) =
-      fetch_matching_pending_approval(conn, ignored_ids, baseline_other_ids, session_id).await
+      fetch_matching_pending_approval_ext(conn, ignored_ids, baseline_other_ids, session_id, idx >= 1)
+        .await
     {
       return Some(ap);
     }
   }
   None
+}
+
+/// Provider tag for the in-group placeholder card shown when an approval
+/// signal arrived but the approval object has not registered yet. The
+/// card stays in the group (waiting_approval, not blocked/error) and is
+/// filled with the real approval by background polling or by the user
+/// tapping 同步确认卡.
+pub(crate) const MUSE_PENDING_SYNC_PROVIDER: &str = "muse_pending_sync";
+pub(crate) const MUSE_PENDING_SYNC_DECISION: &str = "sync_approval";
+pub(crate) const MUSE_PENDING_DISMISS_DECISION: &str = "dismiss_pending";
+
+fn muse_pending_sync_approval(session_id: Option<&str>) -> DirectApprovalRequest {
+  DirectApprovalRequest {
+    provider: MUSE_PENDING_SYNC_PROVIDER.to_string(),
+    approval_id: String::new(),
+    conversation_id: session_id
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string),
+    dispatch_id: None,
+    display_hint: None,
+    message_revision: None,
+    allow_always_scope: None,
+    input_mode: None,
+    input_placeholder: None,
+    summary:
+      "【需要授权】Muse 已触发交互确认，确认卡正在同步到群里。同步完成后这里会显示动作摘要与同意/否定按钮，请在群里确认；也可点「同步确认卡」立即刷新。"
+        .to_string(),
+    options: vec![
+      DirectApprovalOption {
+        label: "同步确认卡".to_string(),
+        decision: MUSE_PENDING_SYNC_DECISION.to_string(),
+        destructive: false,
+      },
+      DirectApprovalOption {
+        label: "确认已处理".to_string(),
+        decision: MUSE_PENDING_DISMISS_DECISION.to_string(),
+        destructive: false,
+      },
+    ],
+  }
+}
+
+/// Fetch the currently pending approval for placeholder-card sync.
+/// Returns Err on transport/HTTP failure so callers keep the card in
+/// waiting state instead of treating it as resolved or blocked.
+pub(crate) async fn fetch_pending_approval_for_sync(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  session_id: Option<&str>,
+) -> Result<Option<DirectApprovalRequest>, String> {
+  if cookie_header.trim().is_empty() {
+    return Err("missing Muse cookie".to_string());
+  }
+  let client = build_protocol_http_client(proxy_url, 15)?;
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+    ProtocolOutcome::NeedsApproval { .. } => return Ok(None),
+  };
+  let all = conn.fetch_all_pending_approvals_result().await?;
+  Ok(pick_matching_pending_approval(
+    &all,
+    &HashSet::new(),
+    &HashSet::new(),
+    session_id,
+    true,
+  ))
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -10528,4 +10827,139 @@ mod tests {
     assert_eq!(latest_cands.len(), 1);
     assert_eq!(latest_cands[0].kind, "video");
   }
+
+  fn approval_req(id: &str, conv: Option<&str>) -> DirectApprovalRequest {
+    DirectApprovalRequest {
+      provider: "muse".to_string(),
+      approval_id: id.to_string(),
+      conversation_id: conv.map(ToString::to_string),
+      dispatch_id: None,
+      display_hint: None,
+      message_revision: None,
+      allow_always_scope: None,
+      input_mode: None,
+      input_placeholder: None,
+      summary: format!("summary-{id}"),
+      options: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn pick_matching_approval_tiers_and_baseline_fallback() {
+    let ignored = HashSet::new();
+    let baseline: HashSet<String> = ["old-1".to_string()].into_iter().collect();
+    // Exact conversation wins over fresh other-conversation approvals.
+    let all = vec![
+      approval_req("fresh-other", Some("sub-sess")),
+      approval_req("exact", Some("main-sess")),
+    ];
+    let picked =
+      pick_matching_pending_approval(&all, &ignored, &baseline, Some("main-sess"), false)
+        .unwrap();
+    assert_eq!(picked.approval_id, "exact");
+    // Sub-task (other conversation) fresh approval is surfaced.
+    let all = vec![approval_req("fresh-other", Some("sub-sess"))];
+    let picked =
+      pick_matching_pending_approval(&all, &ignored, &baseline, Some("main-sess"), false)
+        .unwrap();
+    assert_eq!(picked.approval_id, "fresh-other");
+    // Baseline-only: hidden without fallback, surfaced (annotated) with it.
+    let all = vec![approval_req("old-1", Some("other-sess"))];
+    assert!(
+      pick_matching_pending_approval(&all, &ignored, &baseline, Some("main-sess"), false)
+        .is_none()
+    );
+    let picked =
+      pick_matching_pending_approval(&all, &ignored, &baseline, Some("main-sess"), true)
+        .unwrap();
+    assert_eq!(picked.approval_id, "old-1");
+    assert!(picked.summary.contains("任务开始前已待确认"));
+    // Ignored ids never surface.
+    let ignored: HashSet<String> = ["exact".to_string()].into_iter().collect();
+    let all = vec![approval_req("exact", Some("main-sess"))];
+    assert!(
+      pick_matching_pending_approval(&all, &ignored, &baseline, Some("main-sess"), true)
+        .is_none()
+    );
+    // Retry schedule covers late registration beyond the old ~4.7s.
+    assert!(APPROVAL_RETRY_DELAYS_MS.iter().sum::<u64>() >= 14_000);
+  }
+
+  #[test]
+  fn pending_sync_placeholder_card_is_group_actionable() {
+    let ap = muse_pending_sync_approval(Some("sess-1"));
+    assert_eq!(ap.provider, MUSE_PENDING_SYNC_PROVIDER);
+    assert_eq!(ap.conversation_id.as_deref(), Some("sess-1"));
+    let decisions: Vec<&str> = ap.options.iter().map(|o| o.decision.as_str()).collect();
+    assert_eq!(
+      decisions,
+      vec![MUSE_PENDING_SYNC_DECISION, MUSE_PENDING_DISMISS_DECISION]
+    );
+    assert!(ap.summary.contains("【需要授权】"));
+  }
+
+  #[test]
+  fn widget_choice_input_and_unknown_kinds_stay_visible() {
+    // Generic options array under an unfamiliar kind -> buttons.
+    let entry = serde_json::json!({
+      "widget_id": "w1",
+      "kind": "some_new_card",
+      "data": { "options": [{ "label": "同意" }, { "label": "否定" }] }
+    });
+    let (_, rep) = parse_muse_widget_entry(&entry).unwrap();
+    assert_eq!(
+      rep,
+      MuseWidgetReplacement::Options(vec!["同意".to_string(), "否定".to_string()])
+    );
+    // Confirmation kind with buttons container -> buttons.
+    let entry = serde_json::json!({
+      "widget_id": "w2",
+      "kind": "confirmation",
+      "data": { "buttons": ["继续", "取消"] }
+    });
+    let (_, rep) = parse_muse_widget_entry(&entry).unwrap();
+    assert!(matches!(rep, MuseWidgetReplacement::Options(ref o) if o.len() == 2));
+    // Credential input -> visible secure-input notice, no silent drop.
+    let entry = serde_json::json!({
+      "widget_id": "w3",
+      "kind": "credential",
+      "data": { "prompt": "请输入登录凭据" }
+    });
+    let (_, rep) = parse_muse_widget_entry(&entry).unwrap();
+    assert!(
+      matches!(rep, MuseWidgetReplacement::Text(ref t) if t.contains("安全输入框") && t.contains("不要在群消息里明文发送"))
+    );
+    // Unknown kind -> visible placeholder, never Empty.
+    let entry = serde_json::json!({ "widget_id": "w4", "kind": "mystery_card", "data": {} });
+    let (_, rep) = parse_muse_widget_entry(&entry).unwrap();
+    assert!(
+      matches!(rep, MuseWidgetReplacement::Text(ref t) if t.contains("【交互卡】") && t.contains("mystery_card"))
+    );
+  }
+
+  #[test]
+  fn widget_id_aliases_all_resolve() {
+    let ev = serde_json::json!({
+      "widget_id": "wid-1",
+      "presentation_id": "pres-1",
+      "kind": "options",
+      "data": { "options": ["同意", "否定"] }
+    });
+    let mut widgets = HashMap::new();
+    assert!(collect_muse_widgets_from_value(&ev, &mut widgets));
+    for id in ["wid-1", "pres-1"] {
+      assert!(
+        matches!(widgets.get(id), Some(MuseWidgetReplacement::Options(_))),
+        "alias {id} must resolve"
+      );
+    }
+    let text = apply_muse_widget_replacements(
+      "请确认 [[hatch_widget:pres-1]]",
+      &widgets,
+      false,
+    );
+    assert!(text.contains("[[muse_options]]"));
+    assert!(text.contains("- 同意"));
+  }
+
 }

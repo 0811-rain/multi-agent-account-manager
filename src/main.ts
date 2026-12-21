@@ -15742,7 +15742,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const approvalHtml =
                 msg.status === "waiting_approval" && msg.pendingApproval
                   ? `<div class="direct-approval-card">
-                      <div class="direct-approval-title">${tHtml("需要授权确认")}</div>
+                      <div class="direct-approval-title">${msg.pendingApproval.provider === "muse_pending_sync" ? tHtml("需要授权确认（确认卡同步中）") : tHtml("需要授权确认")}</div>
                       <div class="direct-approval-summary">${escapeHtml(msg.pendingApproval.summary)}</div>
                       <div class="direct-approval-actions">
                         ${msg.pendingApproval.options
@@ -17310,7 +17310,12 @@ function renderPlainTextSegmentWithMuseOptions(segment: string, memberAliases: s
 function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
   const normalized = content
     .replace(/\r\n/g, "\n")
-    .replace(/\[\[hatch_widget:[A-Za-z0-9._:-]*\]?\]?/g, "");
+    // An unresolved interactive card must stay visible in the group so
+    // the user can still answer here; never strip it silently.
+    .replace(
+      /\[\[hatch_widget:[A-Za-z0-9._:-]*\]?\]?/g,
+      "【交互卡】Muse 发送了一张交互确认卡，请直接在群里回复你的选择或「同意 / 否定」。"
+    );
   if (!normalized.includes("[[muse_options]]")) {
     const html = renderMarkdownWithFences(normalized, memberAliases);
     return html || renderPlainTextWithMentions(normalized, memberAliases);
@@ -17858,16 +17863,17 @@ function renderGroupMessagesHtml(
                     const inputHtml = inputMode
                       ? `<input id="group-approval-input-${escapeHtml(msg.id)}" class="modal-input group-approval-input" type="${inputMode === "password" ? "password" : "text"}" data-group-approval-input="${escapeHtml(msg.id)}" placeholder="${escapeHtml(ap.inputPlaceholder ? tBackend(ap.inputPlaceholder) : defaultPh)}" value="${escapeHtml(draftInputVal)}" autocomplete="off" />`
                       : "";
+                    const approvalBusy = inFlightGroupApprovals.has(msg.id);
                     return `
                       <div class="direct-approval-card">
-                        <div class="direct-approval-title">${inputMode ? tHtml("需要输入信息继续") : tHtml("需要授权确认")}</div>
+                        <div class="direct-approval-title">${ap.provider === "muse_pending_sync" ? tHtml("需要授权确认（确认卡同步中）") : inputMode ? tHtml("需要输入信息继续") : tHtml("需要授权确认")}</div>
                         <div class="direct-approval-summary">${escapeHtml(ap.summary)}</div>
                         ${inputHtml}
                         <div class="direct-approval-actions">
                           ${ap.options
                             .map(
                               (opt) =>
-                                `<button class="btn mini-test-btn ${opt.destructive ? "danger-outline" : "primary"}" data-group-approve-msg-id="${escapeHtml(msg.id)}" data-group-approve-decision="${escapeHtml(opt.decision)}" type="button">${escapeHtml(opt.label)}</button>`
+                                `<button class="btn mini-test-btn ${opt.destructive ? "danger-outline" : "primary"}" data-group-approve-msg-id="${escapeHtml(msg.id)}" data-group-approve-decision="${escapeHtml(opt.decision)}" type="button" ${approvalBusy ? "disabled" : ""}>${escapeHtml(opt.label)}</button>`
                             )
                             .join("")}
                           ${senderKey && !meta?.isExternal ? `<button class="btn mini-test-btn" type="button" ${jumpAttrs}>${tHtml("切回网页端")}</button>` : ""}
@@ -31118,6 +31124,8 @@ async function bootstrap(): Promise<void> {
     }
     const choiceBtn = target?.closest<HTMLButtonElement>(".muse-choice-btn");
     if (choiceBtn) {
+      if (choiceBtn.disabled) return;
+      choiceBtn.disabled = true;
       const choiceText = choiceBtn.dataset.museChoiceText?.trim() ?? "";
       const scrollBox = choiceBtn.closest<HTMLElement>("[data-chat-scroll-key]");
       const scrollKey = scrollBox?.dataset.chatScrollKey ?? "";
