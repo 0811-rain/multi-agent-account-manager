@@ -929,7 +929,7 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
     self
       .local_mcp
-      .sync_with_config(Arc::clone(self), next_cfg)
+      .sync_with_config(app.clone(), Arc::clone(self), next_cfg)
       .await;
     Ok((snap, self.local_mcp.status()))
   }
@@ -3268,7 +3268,7 @@ impl SessionManager {
     let tx_inner = Arc::clone(&tx_cell);
     webview
       .eval_with_callback(js, move |raw| {
-        if let Some(sender) = tx_inner.lock().unwrap().take() {
+        if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = sender.send(raw);
         }
       })
@@ -4143,6 +4143,26 @@ impl SessionManager {
     let is_webview_parallel = !member_key.provider_id.is_external()
       && group.workflow_mode == GroupWorkflowMode::Parallel
       && stage_clean.is_none();
+    let cur_user_text = group
+      .messages
+      .iter()
+      .find(|m| m.id == user_msg_id)
+      .map(|m| m.content.as_str())
+      .unwrap_or("");
+    let recent_group_users: Vec<&str> = group
+      .messages
+      .iter()
+      .rev()
+      .filter(|m| m.role == "user" && m.id != user_msg_id)
+      .take(2)
+      .map(|m| m.content.as_str())
+      .collect();
+    let workflow_section =
+      if Self::should_inject_studio_workflow_prompt(cur_user_text, &recent_group_users) {
+        Some(Self::build_studio_workflow_prompt().to_string())
+      } else {
+        None
+      };
     let note_section = if locked.store.settings.ai_note_access_enabled {
       Some(note_agent::build_note_index_prompt(&locked.store.notes))
     } else {
@@ -4326,6 +4346,9 @@ impl SessionManager {
       }
       if let Some(ref ns) = note_section {
         sys_sections.push(ns.clone());
+      }
+      if let Some(ref wf) = workflow_section {
+        sys_sections.push(wf.clone());
       }
       if let Some(ref ds) = desktop_section {
         sys_sections.push(ds.clone());
@@ -4523,6 +4546,9 @@ impl SessionManager {
     if include_note_section {
       if let Some(ns) = note_section {
         sys_sections.push(ns);
+      }
+      if let Some(wf) = workflow_section {
+        sys_sections.push(wf);
       }
       if let Some(ds) = desktop_section {
         sys_sections.push(ds);
