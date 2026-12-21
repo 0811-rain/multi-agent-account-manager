@@ -7451,6 +7451,38 @@ async fn stream_muse_reply_core_ext(
   break 'stream_wait;
   }
 
+  // Final check before declaring an unmatched approval: the approval may
+  // have registered late or under a sub-task conversation. If one is
+  // found, hand it to the normal approval flow (user decides when
+  // auto-approve is off) instead of reporting the turn as blocked.
+  if state.saw_unmatched_approval_signal && !muse_state_has_output(&state) {
+    if let Some(approval) = fetch_matching_pending_approval_with_retry(
+      conn,
+      &ignored_approval_ids,
+      &state.baseline_other_approval_ids,
+      state.session_id.as_deref(),
+    )
+    .await
+    {
+      if let Some(res) = try_handle_muse_approval(
+        conn,
+        proxy_url,
+        cookie_header,
+        &mut state,
+        &mut ignored_approval_ids,
+        auto_approve,
+        &mut auto_rounds,
+        &mut idle_deadline,
+        hard_deadline,
+        approval,
+      )
+      .await
+      {
+        return (res, state.captured_candidates);
+      }
+    }
+  }
+
   if muse_state_has_output(&state) {
     finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
     eprintln!(
@@ -7554,13 +7586,27 @@ async fn fetch_matching_pending_approval(
     }) {
       return Some(exact.clone());
     }
-    all.into_iter().find(|req| {
+    if let Some(empty_conv) = all.iter().find(|req| {
       req
         .conversation_id
         .as_deref()
         .map(str::trim)
         .is_none_or(|c| c.is_empty())
         && !baseline_other_ids.contains(&req.approval_id)
+        && !crate::extensions::is_studio_manual_approval(
+          &req.approval_id,
+          req.conversation_id.as_deref(),
+        )
+    }) {
+      return Some(empty_conv.clone());
+    }
+    // Fallback: approvals created during this turn by sub-tasks/tools may
+    // carry a different conversation_id. baseline_other_ids already
+    // excludes approvals that existed before this turn started, and
+    // try_handle_muse_approval still surfaces the decision to the user
+    // when auto-approve is off, so accepting any new approval is safe.
+    all.into_iter().find(|req| {
+      !baseline_other_ids.contains(&req.approval_id)
         && !crate::extensions::is_studio_manual_approval(
           &req.approval_id,
           req.conversation_id.as_deref(),
@@ -7588,7 +7634,7 @@ async fn fetch_matching_pending_approval_with_retry(
   {
     return Some(ap);
   }
-  for delay_ms in [350u64, 650u64] {
+  for delay_ms in [350u64, 650u64, 1200u64, 2500u64] {
     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     if let Some(ap) =
       fetch_matching_pending_approval(conn, ignored_ids, baseline_other_ids, session_id).await

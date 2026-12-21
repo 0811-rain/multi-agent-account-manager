@@ -75,6 +75,20 @@ clean-room open implementation written for this fork:
   acyclic edges, assets copied into the project directory, exports
   confined to the project output directory).
 
+## Muse approval matching fix
+
+Group-chat turns repeatedly stalled with "approval not exposed to the
+native approval interface": `fetch_matching_pending_approval` in
+`protocol_muse.rs` only accepted approvals whose `conversation_id`
+exactly matched the turn's session (or was empty), so approvals created
+mid-turn by sub-tasks/tools under another conversation were excluded.
+Fix: priority exact conversation match > empty conversation (non-
+baseline) > any non-baseline new approval (baseline already excludes
+pre-existing approvals; ignored and studio-manual approvals stay
+excluded, and with auto-approve off the user still decides in the UI).
+Approval fetch retries extended to 350/650/1200/2500 ms, plus a final
+fetch before the stream declares an unmatched approval.
+
 ## Build
 
 `.github/workflows/clean-windows-build.yml` builds the Windows x64 NSIS
