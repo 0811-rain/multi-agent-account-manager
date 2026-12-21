@@ -841,6 +841,8 @@ export interface UpdateCheckResult {
   filename: string | null;
   size: number | null;
   releasePageUrl: string;
+  cleanTag?: string | null;
+  cleanBaseVersion?: string | null;
 }
 
 export interface UpdateProgressEvent {

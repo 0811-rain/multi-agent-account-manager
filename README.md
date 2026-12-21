@@ -66,12 +66,14 @@
 
 ## 核心功能
 
-- **多账号隔离 & 实时额度**：系统原生隔离容器，升级保留登录态（`v0.8+` SQLite 本地存储）；紧凑展示剩余额度与重置时间，支持轻量聊天 ↔ 网页窗口一键切换。
-- **多 AI 群聊 & 文档解析**：支持 **并行讨论 / 评审流 / A2A 接力 / 指挥官派活** 4 种模式与 `@渠道` 自动切号；单聊/群聊支持拖拽图片、视频及 PDF / Word / Excel 自动提取文本（`v0.9+`），PDF 内联翻页预览。
-- **四端代理池（内置 sing-box）**：macOS / Windows / iOS / Android 均支持订阅解析、测速筛选、绕过系统 TUN、Resin 动态换 IP 与二级前置中转；桌面端也兼容 Clash Verge 多端口。
-- **端到端加密同步**：支持局域网扫码直传（3 分钟失效）、可选 Cloudflare 加密中转、Docker / CF Workers 自建 WebSocket 实时同步、WebDAV 与 `.maam` 加密备份，均采用只增不删合并。
-- **内置大脑 · 控电脑 · MCP**：可接 6 类模型预设，也可直接让 Muse / Hark / Cue 调用 10 项桌面工具；默认高危审批 + `Cmd/Ctrl+Shift+Esc` 急停；支持手机远程控电脑与双向 MCP 桥接（Claude Code / Playwright）。
-- **扩展 · 消息通道 · 笔记本**：Chrome / Edge 侧栏伴侣扩展（自动热更新）、微信 iLink / QQ 机器人远程对话、AI 可读写 Markdown 全局笔记本；`v0.8+` 全新 Liquid Glass 外观与免费翻译。
+- **多账号隔离 & 实时额度**：系统原生隔离容器，升级保留登录态（`v0.8+` SQLite 本地存储）；紧凑展示剩余额度与重置时间（桌面端悬浮 2 秒展开详情），支持轻量聊天 ↔ 网页窗口一键切换。
+- **多 AI 群聊 & 媒体解析**：支持 **并行讨论 / 评审流 / A2A 接力 / 指挥官派活** 4 种模式与 `@渠道` 自动切号；支持大视频拖拽上传（500MB 分片）、PDF / Word / Excel 文本提取与内联预览、跨端视频一键下载（移动端直存系统相册）。
+- **创作工作台 / 无限画布（Pro）**：支持多参考图生视频、自定义视频时长（最高 30s+），也可在单聊/群聊中直接让 AI 生成并驱动画布工作流。
+- **一键群发（桌面 + 移动端）**：设置页独立「一键群发」Tab（移动端「我」页直达），自动隐藏未登录渠道，支持预置/自定义提示词向所选渠道全部已登录账号并发发送。
+- **四端代理池（内置 sing-box）**：macOS / Windows / iOS / Android 均支持订阅解析、按 Muse / Hark / Cue 等目标平台连通性直测与热连接真实 RTT、绕过系统 TUN、Resin 动态换 IP 与二级中转；桌面端兼容 Clash Verge 多端口。
+- **端到端加密同步**：支持局域网扫码直传（3 分钟失效）、可选 Cloudflare 加密中转、Docker / CF Workers 自建 WebSocket 实时同步、WebDAV 与 `.maam` 加密备份，完整同步 Meta 子域 Cookie（只增不删合并）。
+- **本地 MCP 服务 & 控电脑**：桌面端内置 `127.0.0.1` Bearer 鉴权 MCP 服务（不暴露 Cookie），外部 Agent 可查询/调用各登录账号及画布工作流；支持 10 项桌面工具、高危审批、`Cmd/Ctrl+Shift+Esc` 急停与手机远程控电脑。
+- **扩展 · 消息通道 · 跨端体验**：Chrome / Edge 侧栏伴侣扩展（自动热更新）、微信 iLink / QQ 机器人、Markdown 全局笔记本；四端暗色主题与 Liquid Glass 外观、免费翻译、Android 16KB 页对齐与 iOS 中文系统弹窗。
 
 ## 界面预览
 
@@ -98,8 +100,8 @@
 | --- | --- | --- |
 | macOS | `account-manager-macos-universal.dmg` | Apple Silicon & Intel（macOS 14+）；先拖进 `/Applications`，遇拦截执行 `xattr -rd com.apple.quarantine /Applications/叠号.app` |
 | Windows | `account-manager-windows-x64-setup.exe` | x64（Win 10 / 11）；遇 SmartScreen 点「更多信息 → 仍要运行」，Win10 精简版需装 WebView2 |
-| Android | `account-manager-android-universal-release.apk` | Android 7.0+；允许未知来源安装，支持应用内校验更新 |
-| iOS | `account-manager-ios-unsigned.ipa` | iOS 17.0+ 未签名包，需用 Sideloadly / SideStore / AltStore 自签 |
+| Android | `account-manager-android-universal-release.apk` | Android 7.0+（16KB 页对齐，兼容 Android 15/16）；允许未知来源安装，支持应用内校验更新 |
+| iOS | `account-manager-ios-unsigned.ipa` | iOS 17.0+ 未签名包（简体中文系统弹窗），需用 Sideloadly / SideStore / AltStore 自签 |
 | 浏览器扩展 | `account-manager-browser-extension.zip` | Chrome / Edge 开启开发者模式解压拖入 |
 
 > 自建实时同步镜像：`ghcr.io/ldjx7/diehao-sync-server:latest`（[`sync-server/`](sync-server)）｜[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)

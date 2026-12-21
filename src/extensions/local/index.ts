@@ -31,7 +31,9 @@ function syncContext(ctx: DesktopExtensionContext) {
 
 function mountIfNeeded(ctx: DesktopExtensionContext) {
   syncContext(ctx);
-  const container = document.getElementById("open-studio-root");
+  const container =
+    document.getElementById("open-studio-root") ??
+    document.getElementById("open-studio-split-root");
   if (!container) {
     if (root) {
       root.unmount();
@@ -56,9 +58,9 @@ const extension: DesktopExtension = {
   desktopTabs: [
     {
       id: TAB_ID,
-      label: () => "创意工作台",
+      label: () => "创作工作台",
       railLabel: () => "工作台",
-      railAriaLabel: () => "创意工作台",
+      railAriaLabel: () => "创作工作台",
       railIconSvg:
         '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/><path d="M10 6.5h6a2 2 0 0 1 2 2V14M14 17.5H8a2 2 0 0 1-2-2V10"/></svg>',
       searchPlaceholder: () => "搜索工作流",
@@ -66,9 +68,13 @@ const extension: DesktopExtension = {
       hidesNativeWebview: true,
       fullWidthStage: true,
       renderList: () =>
-        '<div style="padding:12px;color:#9aa0a6">创意工作台项目在右侧画布区管理。</div>',
+        '<div style="padding:12px;color:#9aa0a6">创作工作台项目在画布区管理。</div>',
       renderStage: () =>
         '<div id="open-studio-root" style="height:100%;min-height:0"></div>',
+      // Split workspace: left AI chats + right creative studio canvas
+      // side by side, using the host split framework.
+      renderSplitStage: () =>
+        '<div id="open-studio-split-root" style="height:100%;min-height:0"></div>',
       onPlusClick: (ctx) => {
         syncContext(ctx);
         ctx.setActiveTab(TAB_ID);

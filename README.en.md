@@ -66,12 +66,14 @@ If Diehao saves you time, feel free to sponsor a few AI tokens ☕ (free & open 
 
 ## Key Features
 
-- **Account Isolation & Live Quotas**: OS-native isolated containers (`v0.8+` SQLite storage), live quota tracking, and one-click lightweight ↔ WebView switching.
-- **Multi-AI Group Chat & Docs**: **Parallel / Review / A2A Relay / Commander** modes, `@channel` auto-switching, `v0.9+` document extraction (PDF / DOCX / XLSX), and inline PDF preview.
-- **4-Platform Proxy Pool (sing-box)**: Built into macOS, Windows, iOS, and Android with subscription import, latency testing, bypass-TUN, Resin IP rotation, 2-hop pre-proxy, and Clash Verge support.
-- **Zero-Knowledge Encrypted Sync**: One-time LAN QR transfer, optional Cloudflare relay, Docker / CF Workers WebSocket realtime sync, WebDAV, and `.maam` snapshots (add-only merge).
-- **Brain · Computer Use · MCP**: 6 LLM presets or direct tool use from Muse / Hark / Cue; tiered approvals + `Cmd/Ctrl+Shift+Esc` kill switch; E2EE remote control from mobile; bidirectional MCP (Claude Code / Playwright).
-- **Companion, IM & Notebook**: Auto-updating Chrome/Edge sidebar extension, WeChat iLink / QQ Bot bridges, shared Markdown notebook, `v0.8+` Liquid Glass UI, and built-in free translation.
+- **Account Isolation & Live Quotas**: OS-native isolated containers (`v0.8+` SQLite storage), compact quota tracking (2s hover details on desktop), and one-click lightweight ↔ WebView switching.
+- **Multi-AI Group Chat & Media**: **Parallel / Review / A2A Relay / Commander** modes, `@channel` auto-switching, chunked drag-and-drop video upload (500MB), PDF / DOCX / XLSX text extraction, inline PDF preview, and cross-platform video downloads (saved to Photos on mobile).
+- **Creative Studio / Infinite Canvas (Pro)**: Multi-reference image-to-video, custom durations (up to 30s+), and AI-driven canvas workflow creation directly from direct/group chats.
+- **One-Click Broadcast (Desktop & Mobile)**: Dedicated **Broadcast** tab in Settings (direct entry in Mobile "Me" tab) that hides unlogged channels and concurrently sends a preset or custom prompt to all logged-in accounts in selected channels.
+- **4-Platform Proxy Pool (sing-box)**: Built into macOS, Windows, iOS, and Android with subscription import, target-platform probes (Muse / Hark / Cue) with warm-connection RTT, bypass-TUN, Resin IP rotation, 2-hop pre-proxy, and Clash Verge support.
+- **Zero-Knowledge Encrypted Sync**: One-time LAN QR transfer, optional Cloudflare relay, Docker / CF Workers WebSocket realtime sync, WebDAV, and `.maam` snapshots with full Meta subdomain cookie sync (add-only merge).
+- **Local MCP Server & Computer Use**: Built-in `127.0.0.1` Bearer-authenticated MCP server (never exposes cookies) letting external agents list/call accounts and studio workflows; 10 desktop tools, tiered approvals, `Cmd/Ctrl+Shift+Esc` kill switch, and E2EE mobile remote control.
+- **Companion, IM & Cross-Platform Polish**: Auto-updating Chrome/Edge sidebar extension, WeChat iLink / QQ Bot bridges, shared Markdown notebook, dark theme + Liquid Glass UI across all 4 platforms, built-in free translation, Android 16KB page alignment, and Simplified Chinese iOS prompts.
 
 ## Screenshots
 
@@ -98,8 +100,8 @@ Download from [GitHub Releases](https://github.com/ldjx7/multi-agent-account-man
 | --- | --- | --- |
 | macOS | `account-manager-macos-universal.dmg` | Apple Silicon & Intel (macOS 14+); drag to `/Applications`, run `xattr -rd com.apple.quarantine /Applications/叠号.app` if warned |
 | Windows | `account-manager-windows-x64-setup.exe` | x64 (Win 10 / 11); SmartScreen → More info → Run anyway; WebView2 required |
-| Android | `account-manager-android-universal-release.apk` | Android 7.0+; allow unknown apps; SHA-256 verified in-app updates |
-| iOS | `account-manager-ios-unsigned.ipa` | Unsigned iOS 17.0+ IPA; self-sign via Sideloadly / SideStore / AltStore |
+| Android | `account-manager-android-universal-release.apk` | Android 7.0+ (16KB page-aligned for Android 15/16); allow unknown apps; SHA-256 verified in-app updates |
+| iOS | `account-manager-ios-unsigned.ipa` | Unsigned iOS 17.0+ IPA (Simplified Chinese prompts); self-sign via Sideloadly / SideStore / AltStore |
 | Browser Extension | `account-manager-browser-extension.zip` | Load unpacked in Chrome / Edge Developer Mode |
 
 > Self-hosted sync server: `ghcr.io/ldjx7/diehao-sync-server:latest` ([`sync-server/`](sync-server)) | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ldjx7/multi-agent-account-manager/tree/main/sync-server-cf)

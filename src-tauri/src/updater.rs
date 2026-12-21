@@ -12,6 +12,16 @@ const GITHUB_LATEST_API_URL: &str =
   "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
 const RELEASES_PAGE_URL: &str =
   "https://github.com/ldjx7/multi-agent-account-manager/releases";
+// CLEAN BUILD: update check only queries GitHub Releases (upstream for
+// changelog, our fork for the clean installer). No author server.
+// Installing is only ever allowed from the fork, never upstream, so an
+// update cannot bring back telemetry / author server / closed Pro.
+const FORK_LATEST_API_URL: &str =
+  "https://api.github.com/repos/0811-rain/multi-agent-account-manager/releases/latest";
+const FORK_RELEASES_PAGE_URL: &str =
+  "https://github.com/0811-rain/multi-agent-account-manager/releases";
+const FORK_DOWNLOAD_PREFIX: &str =
+  "https://github.com/0811-rain/multi-agent-account-manager/releases/download/";
 // CLEAN BUILD: author server URL is hard-coded empty.
 const RAW_SERVER_URL: &str = "";
 
@@ -88,6 +98,9 @@ pub struct UpdateCheckResult {
   pub filename: Option<String>,
   pub size: Option<u64>,
   pub release_page_url: String,
+  // CLEAN BUILD: fork clean-build availability for this update.
+  pub clean_tag: Option<String>,
+  pub clean_base_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -153,7 +166,7 @@ struct GithubRelease {
   assets: Vec<GithubAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GithubAsset {
   name: String,
   browser_download_url: String,
@@ -390,54 +403,19 @@ fn manifest_to_update_result(
     release_page_url: manifest
       .release_page_url
       .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+    clean_tag: None,
+    clean_base_version: None,
   })
 }
 
 pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
-  // CLEAN BUILD: update checking is disabled; no network request is made.
-  let current_version = app.package_info().version.to_string();
-  return Ok(UpdateCheckResult {
-    current_version: current_version.clone(),
-    latest_version: current_version,
-    has_update: false,
-    release_notes: "清理版已禁用自动更新与更新检查。".to_string(),
-    pub_date: None,
-    download_url: None,
-    sha256: None,
-    filename: None,
-    size: None,
-    release_page_url: RELEASES_PAGE_URL.to_string(),
-  });
-  #[allow(unreachable_code)]
+  // CLEAN BUILD: consent-based update check. Only GitHub Releases are
+  // queried (upstream changelog + fork clean build). Nothing is
+  // downloaded or installed here; the UI asks the user first, and the
+  // only installable package is the fork clean build.
   let current_version = app.package_info().version.to_string();
   let platform_key = crate::platform::current_platform_name();
-  let user_agent = format!("multi-agent-account-manager/{current_version}");
-
-  if let Some(srv_url) = server_releases_url() {
-    if let Ok((200..=299, body)) =
-      fetch_text_with_status(app, &srv_url, &user_agent, Some("application/json")).await
-    {
-      if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-        let manifest_val = val.get("manifest").cloned().unwrap_or(val);
-        if let Ok(manifest) = serde_json::from_value::<LatestManifest>(manifest_val) {
-          if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest)
-          {
-            return Ok(res);
-          }
-        }
-      }
-    }
-  }
-
-  if let Ok((200..=299, body)) =
-    fetch_text_with_status(app, LATEST_MANIFEST_URL, &user_agent, Some("application/json")).await
-  {
-    if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
-      if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest) {
-        return Ok(res);
-      }
-    }
-  }
+  let user_agent = format!("multi-agent-account-manager/{current_version}-clean");
 
   let (status, body) = fetch_text_with_status(
     app,
@@ -446,31 +424,50 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     Some("application/vnd.github+json"),
   )
   .await?;
-
-  if status == 404 {
-    return Ok(UpdateCheckResult {
-      current_version: current_version.clone(),
-      latest_version: current_version,
-      has_update: false,
-      release_notes: "当前仓库尚未发布任何 GitHub Release 版本。".to_string(),
-      pub_date: None,
-      download_url: None,
-      sha256: None,
-      filename: None,
-      size: None,
-      release_page_url: RELEASES_PAGE_URL.to_string(),
-    });
-  }
-
   if !(200..=299).contains(&status) {
     return Err(format!("检查更新失败（GitHub API HTTP {status}）"));
   }
-
   let release: GithubRelease =
     serde_json::from_str(&body).map_err(|e| format!("解析更新信息失败: {e}"))?;
   let latest_version = clean_version(&release.tag_name).to_string();
-  let has_update = is_newer_version(&current_version, &latest_version);
-  let asset = select_github_asset(&release.assets, platform_key);
+  let upstream_newer = is_newer_version(&current_version, &latest_version);
+
+  // Fork clean build (tag like clean-v0.9.10-r5).
+  let mut clean_tag: Option<String> = None;
+  let mut clean_base: Option<String> = None;
+  let mut clean_asset: Option<GithubAsset> = None;
+  if let Ok((200..=299, fork_body)) = fetch_text_with_status(
+    app,
+    FORK_LATEST_API_URL,
+    &user_agent,
+    Some("application/vnd.github+json"),
+  )
+  .await
+  {
+    if let Ok(fork) = serde_json::from_str::<GithubRelease>(&fork_body) {
+      if let Some(rest) = fork.tag_name.strip_prefix("clean-v") {
+        let base = rest.split("-r").next().unwrap_or(rest).to_string();
+        if is_newer_version(&current_version, &base) {
+          clean_asset = select_github_asset(&fork.assets, platform_key).cloned();
+          clean_tag = Some(fork.tag_name.clone());
+          clean_base = Some(base);
+        }
+      }
+    }
+  }
+  let clean_ready = clean_tag.is_some() && clean_asset.is_some();
+  let has_update = upstream_newer || clean_ready;
+  let mut notes = release.body.clone().unwrap_or_default();
+  if has_update && !clean_ready {
+    notes = format!(
+      "上游已发布 v{latest_version}，但清理版尚未变基重编。\n为避免装回原版（会带回遥测与作者服务器、丢失自研工作台），请勿直接下载原版；等清理版发布后这里会提供下载。\n\n{notes}"
+    );
+  } else if clean_ready {
+    notes = format!(
+      "清理版 {} 已发布，可下载覆盖安装（保留账号与数据）。\n\n{notes}",
+      clean_tag.as_deref().unwrap_or("")
+    );
+  }
 
   Ok(UpdateCheckResult {
     current_version: current_version.clone(),
@@ -480,15 +477,25 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
       latest_version
     },
     has_update,
-    release_notes: release.body.unwrap_or_default(),
+    release_notes: notes,
     pub_date: release.published_at,
-    download_url: asset.map(|a| a.browser_download_url.clone()),
-    sha256: asset.and_then(|a| extract_sha256_digest(a.digest.as_deref())),
-    filename: asset.map(|a| a.name.clone()),
-    size: asset.map(|a| a.size),
-    release_page_url: release
-      .html_url
-      .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+    download_url: clean_asset
+      .as_ref()
+      .map(|a| a.browser_download_url.clone()),
+    sha256: clean_asset
+      .as_ref()
+      .and_then(|a| extract_sha256_digest(a.digest.as_deref())),
+    filename: clean_asset.as_ref().map(|a| a.name.clone()),
+    size: clean_asset.as_ref().map(|a| a.size),
+    release_page_url: if clean_ready {
+      FORK_RELEASES_PAGE_URL.to_string()
+    } else {
+      release
+        .html_url
+        .unwrap_or_else(|| RELEASES_PAGE_URL.to_string())
+    },
+    clean_tag,
+    clean_base_version: clean_base,
   })
 }
 
@@ -909,10 +916,15 @@ pub async fn download_and_install_update(
   app: &AppHandle,
   req: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
-  // CLEAN BUILD: in-app update download/install is disabled.
-  let _ = (app, req);
-  return Err("清理版已禁用应用内更新下载与安装".to_string());
-  #[allow(unreachable_code)]
+  // CLEAN BUILD: only the fork clean build may be installed in-app,
+  // and only after the user explicitly consented in the update dialog.
+  // Upstream packages are refused so telemetry/author server/closed
+  // Pro can never come back through an update.
+  if !req.download_url.starts_with(FORK_DOWNLOAD_PREFIX) {
+    return Err(
+      "清理版只允许安装 fork 的清理版安装包，已拒绝该下载地址".to_string(),
+    );
+  }
   let validated_url = validate_download_url(&req.download_url)?;
   let _guard = UpdateLockGuard::try_acquire()?;
   let current_version = app.package_info().version.to_string();
