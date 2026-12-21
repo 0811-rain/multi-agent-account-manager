@@ -1,0 +1,79 @@
+name: Clean Windows build
+
+# Clean build of Multi-Agent Account Manager (Diehao):
+# telemetry hard-disabled, auto-update disabled, no author server baked in.
+# See CLEAN_BUILD.md. No secrets are used by this workflow.
+on:
+  push:
+    branches: ["main", "clean-build"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows x64 (clean)
+    runs-on: windows-2025
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify no author-server injection points remain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -RInE 'option_env!\("(DIEHAO_SERVER_URL|MAAM_RELAY_URL|DIEHAO_PRO_PUBLIC_KEY_B64)"\)' src-tauri/src src-tauri/build.rs; then
+            echo "Author-server compile-time injection point found; refusing to build." >&2
+            exit 1
+          fi
+          test ! -e src-tauri/src/extensions_local
+          test ! -e .env.local
+          echo "Clean-build checks passed."
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - run: npm ci
+      - name: Fetch sing-box sidecar binary (SagerNet official release)
+        run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
+      - name: Build Windows NSIS installer (no secrets, no author server)
+        shell: pwsh
+        run: |
+          Remove-Item Env:DIEHAO_SERVER_URL -ErrorAction SilentlyContinue
+          Remove-Item Env:DIEHAO_PRO_PUBLIC_KEY_B64 -ErrorAction SilentlyContinue
+          Remove-Item Env:MAAM_RELAY_URL -ErrorAction SilentlyContinue
+          npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.desktop.conf.json --ci
+      - name: Package installer and checksum
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "NSIS installer not found" }
+          New-Item -ItemType Directory -Force dist-clean | Out-Null
+          Copy-Item $exe.FullName "dist-clean/account-manager-windows-x64-clean-setup.exe"
+          $hash = (Get-FileHash "dist-clean/account-manager-windows-x64-clean-setup.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  account-manager-windows-x64-clean-setup.exe" | Out-File -Encoding ascii "dist-clean/SHA256SUMS.txt"
+          Get-Content "dist-clean/SHA256SUMS.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-clean-nsis
+          path: dist-clean/*
+          if-no-files-found: error
+      - name: Publish clean-build release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "clean-v0.9.8-r${{ github.run_number }}"
+          gh release create $tag `
+            "dist-clean/account-manager-windows-x64-clean-setup.exe" `
+            "dist-clean/SHA256SUMS.txt" `
+            --title "Multi-Agent Account Manager v0.9.8 clean build (Windows x64)" `
+            --notes "Self-built clean build from audited open source. Telemetry hard-disabled, auto-update disabled, no author server baked in. See CLEAN_BUILD.md. Unsigned installer: Windows SmartScreen may warn on first run."
