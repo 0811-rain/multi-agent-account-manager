@@ -1158,6 +1158,20 @@ button {
   line-height: 1.66;
 }
 
+.guide-page .header-glass {
+  gap: 0.65rem;
+}
+
+.guide-page .site-nav {
+  gap: clamp(0.12rem, 0.55vw, 0.45rem);
+  min-width: 0;
+}
+
+.guide-page .site-nav a {
+  padding: 0.34rem 0.56rem;
+  font-size: 0.86rem;
+}
+
 .doc-hero {
   padding-block: clamp(2rem, 4.5vw, 3.4rem) 1.5rem;
 }
@@ -2530,6 +2544,12 @@ button {
 
   .float-bottom {
     left: 0.6rem;
+  }
+}
+
+@media (max-width: 1080px) {
+  .guide-page .site-nav {
+    display: none;
   }
 }
 
