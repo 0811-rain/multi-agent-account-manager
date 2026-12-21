@@ -707,7 +707,7 @@ node.key.as_str()
 } else {
 node.title.as_str()
 };
-parts.push(format!("\n{text}"));
+parts.push(format!("[{label}]\n{text}"));
 }
 }
 parts.join("\n\n")

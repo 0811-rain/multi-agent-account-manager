@@ -81,7 +81,7 @@ pub async fn start_background_services(
 
 pub fn register_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
   builder.plugin(
-    tauri::plugin::Builder::new("open-studio")
+    tauri::plugin::Builder::<tauri::Wry, ()>::new("open-studio")
       .invoke_handler(tauri::generate_handler![
         studio::commands::studio_list_projects,
         studio::commands::studio_get_project,
