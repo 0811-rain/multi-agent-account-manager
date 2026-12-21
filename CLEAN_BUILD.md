@@ -50,6 +50,31 @@ Not included (not in the open-source tree): the closed Pro extension
 (task cards, local API gateway, group automation, remote computer control
 via the official sync service, Pro licensing).
 
+## Open creative studio extension (self-developed)
+
+The closed Pro creative studio (infinite-canvas workflows) is replaced by a
+clean-room open implementation written for this fork:
+
+- Backend: `src-tauri/src/open_studio/` (plugin name `open-studio`),
+  wired through the upstream extension points in `extensions.rs` /
+  `build.rs`. Projects are JSON under
+  `<app_data_dir>/open_studio/projects/`, assets/outputs alongside.
+  Implements the `diehao_studio_*` MCP tools and the chat
+  "generate to studio / generate and run" buttons.
+- Frontend: `src/extensions/local/` registers an "open-studio" desktop
+  tab with a React Flow canvas (drag, connect, auto-layout, node
+  editing, run status polling, output preview).
+- Run engine: topological execution of text/asset/ai_write/ai_image/
+  pick_image/ai_video/export nodes. AI nodes go through the existing
+  Muse account protocol (`send_studio_muse_request`); no other network
+  access, no shell execution.
+- Boundaries unchanged: remote control, group automation, the local API
+  gateway, and Pro licensing remain unimplemented safe stubs; telemetry,
+  auto-update, and author-server connections stay disabled. Workflow
+  JSON is treated as untrusted input (kind whitelist, size caps,
+  acyclic edges, assets copied into the project directory, exports
+  confined to the project output directory).
+
 ## Build
 
 `.github/workflows/clean-windows-build.yml` builds the Windows x64 NSIS

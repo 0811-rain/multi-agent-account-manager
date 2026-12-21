@@ -1,5 +1,5 @@
 #[cfg(has_local_extensions)]
-#[path = "extensions_local/mod.rs"]
+#[path = "open_studio/mod.rs"]
 mod local;
 
 #[cfg_attr(not(has_local_extensions), allow(dead_code))]

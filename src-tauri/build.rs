@@ -206,16 +206,16 @@ fn main() {
     println!("cargo:rustc-link-lib=resolv");
   }
   println!("cargo:rustc-check-cfg=cfg(has_local_extensions)");
-  println!("cargo:rerun-if-changed=src/extensions_local");
-  println!("cargo:rerun-if-changed=src/extensions_local/mod.rs");
-  println!("cargo:rerun-if-changed=src/extensions_local/commands.txt");
+  println!("cargo:rerun-if-changed=src/open_studio");
+  println!("cargo:rerun-if-changed=src/open_studio/mod.rs");
+  println!("cargo:rerun-if-changed=src/open_studio/commands.txt");
 
   let mut attributes = tauri_build::Attributes::new()
     .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS));
 
-  if std::path::Path::new("src/extensions_local/mod.rs").exists() {
+  if std::path::Path::new("src/open_studio/mod.rs").exists() {
     println!("cargo:rustc-cfg=has_local_extensions");
-    if let Ok(raw) = std::fs::read_to_string("src/extensions_local/commands.txt") {
+    if let Ok(raw) = std::fs::read_to_string("src/open_studio/commands.txt") {
       let refs: Vec<&'static str> = raw
         .lines()
         .map(str::trim)
@@ -225,7 +225,7 @@ fn main() {
       if !refs.is_empty() {
         let leaked: &'static [&'static str] = Box::leak(refs.into_boxed_slice());
         attributes = attributes.plugin(
-          "pro",
+          "open-studio",
           tauri_build::InlinedPlugin::new().commands(leaked),
         );
       }

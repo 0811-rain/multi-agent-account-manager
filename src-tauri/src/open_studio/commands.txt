@@ -1,0 +1,10 @@
+# Open creative studio plugin commands (plugin name: open-studio)
+studio_list_projects
+studio_get_project
+studio_create_project
+studio_save_project
+studio_delete_project
+studio_run_project
+studio_get_status
+studio_import_asset
+studio_read_output_file

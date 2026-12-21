@@ -121,7 +121,10 @@ export function getDesktopExtensions(): readonly DesktopExtension[] {
 }
 
 export function hasProExtensions(): boolean {
-  return loadedExtensions.length > 0;
+  // Only the closed-source Pro extension (id "pro") unlocks Pro UI.
+  // Open extensions such as "open-studio" must not expose task cards,
+  // the API gateway, or group automation entries.
+  return loadedExtensions.some((ext) => ext.id === "pro");
 }
 
 export function getDesktopExtensionTabs(): DesktopExtensionTab[] {
