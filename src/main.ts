@@ -18,10 +18,8 @@ function localizeAccountAlias(alias: string | null | undefined): string {
   return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
 }
 
-function trackFeature(feature: string): void {
-  const clean = feature.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "_").slice(0, 64);
-  if (!clean) return;
-  void invoke("record_telemetry_feature", { feature: clean }).catch(() => {});
+function trackFeature(_feature: string): void {
+  // CLEAN BUILD: telemetry is permanently disabled; feature usage is not recorded.
 }
 
 function logClientDiagnostic(level: "INFO" | "WARN" | "ERROR", category: string, message: string): void {
@@ -8972,20 +8970,7 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
   }
 }
 
-async function maybeAutoCheckForUpdates(): Promise<void> {
-  if (updateState.checking || updateState.installing) return;
-  const now = Date.now();
-  if (updateState.lastCheckedAt === 0) {
-    if (updateState.lastFailedAt === 0 || now - updateState.lastFailedAt >= 2 * 60 * 1000) {
-      await runCheckForUpdates(true);
-    }
-    return;
-  }
-  const interval = updateState.result?.hasUpdate ? 2 * 60 * 60 * 1000 : 30 * 60 * 1000;
-  if (now - updateState.lastCheckedAt >= interval) {
-    await runCheckForUpdates(true);
-  }
-}
+// CLEAN BUILD: automatic update checking removed.
 
 async function runDownloadAndInstall(): Promise<void> {
   const res = updateState.result;
@@ -31318,21 +31303,11 @@ async function bootstrap(): Promise<void> {
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
   requestAnimationFrame(handleDesktopLayoutChange);
   void refreshProxyHealth(snapshot.selectedProviderId);
-  setTimeout(() => {
-    void runCheckForUpdates(true);
-  }, 3000);
+  // CLEAN BUILD: no automatic update check on startup.
   let lastWelfareFocusRefreshAt = 0;
-  setTimeout(() => {
-    lastWelfareFocusRefreshAt = Date.now();
-    void refreshWelfareData(true, true);
-  }, 1500);
-  window.setInterval(() => {
-    void maybeAutoCheckForUpdates();
-  }, 30 * 60 * 1000);
-  window.setInterval(() => {
-    lastWelfareFocusRefreshAt = Date.now();
-    void refreshWelfareData(false, true);
-  }, 5 * 60 * 1000);
+  // CLEAN BUILD: no automatic welfare/sponsors/lottery refresh.
+  // CLEAN BUILD: no periodic automatic update check.
+  // CLEAN BUILD: no periodic welfare refresh.
   window.addEventListener("focus", () => {
     if (clearUnreadForActiveSelection(snapshot)) {
       rerenderPreservingScroll();
@@ -31341,11 +31316,8 @@ async function bootstrap(): Promise<void> {
       lastSyncedDesktopLayoutKey = "";
       syncDesktopLeftPaneWidthToBackend(false);
     }
-    void maybeAutoCheckForUpdates();
-    if (Date.now() - lastWelfareFocusRefreshAt > 60 * 1000) {
-      lastWelfareFocusRefreshAt = Date.now();
-      void refreshWelfareData(false, true);
-    }
+    // CLEAN BUILD: automatic update check disabled.
+    void lastWelfareFocusRefreshAt;
   });
   window.addEventListener("blur", () => {
     hideQuotaHoverPopover();
@@ -31473,7 +31445,7 @@ async function bootstrap(): Promise<void> {
   };
 
   window.addEventListener("online", () => {
-    void maybeAutoCheckForUpdates();
+    // CLEAN BUILD: automatic update check disabled.
     triggerSilentSelfHostedPull();
   });
   document.addEventListener("visibilitychange", () => {
@@ -31485,7 +31457,7 @@ async function bootstrap(): Promise<void> {
       if (clearUnreadForActiveSelection(snapshot)) {
         rerenderPreservingScroll();
       }
-      void maybeAutoCheckForUpdates();
+      // CLEAN BUILD: automatic update check disabled.
       triggerSilentSelfHostedPull();
     }
   });

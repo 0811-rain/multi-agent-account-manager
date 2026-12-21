@@ -12,10 +12,8 @@ const GITHUB_LATEST_API_URL: &str =
   "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
 const RELEASES_PAGE_URL: &str =
   "https://github.com/ldjx7/multi-agent-account-manager/releases";
-const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
-  Some(v) => v,
-  None => "",
-};
+// CLEAN BUILD: author server URL is hard-coded empty.
+const RAW_SERVER_URL: &str = "";
 
 fn is_allowed_http_loopback(url: &Url) -> bool {
   url.scheme() == "http"
@@ -396,6 +394,21 @@ fn manifest_to_update_result(
 }
 
 pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
+  // CLEAN BUILD: update checking is disabled; no network request is made.
+  let current_version = app.package_info().version.to_string();
+  return Ok(UpdateCheckResult {
+    current_version: current_version.clone(),
+    latest_version: current_version,
+    has_update: false,
+    release_notes: "清理版已禁用自动更新与更新检查。".to_string(),
+    pub_date: None,
+    download_url: None,
+    sha256: None,
+    filename: None,
+    size: None,
+    release_page_url: RELEASES_PAGE_URL.to_string(),
+  });
+  #[allow(unreachable_code)]
   let current_version = app.package_info().version.to_string();
   let platform_key = crate::platform::current_platform_name();
   let user_agent = format!("multi-agent-account-manager/{current_version}");
@@ -896,6 +909,10 @@ pub async fn download_and_install_update(
   app: &AppHandle,
   req: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
+  // CLEAN BUILD: in-app update download/install is disabled.
+  let _ = (app, req);
+  return Err("清理版已禁用应用内更新下载与安装".to_string());
+  #[allow(unreachable_code)]
   let validated_url = validate_download_url(&req.download_url)?;
   let _guard = UpdateLockGuard::try_acquire()?;
   let current_version = app.package_info().version.to_string();
@@ -1191,7 +1208,11 @@ async fn load_remote_community_qr() -> Result<CommunityQrInfo, String> {
   Ok(info)
 }
 
-pub async fn fetch_community_qr(force: bool) -> Result<CommunityQrInfo, String> {
+pub async fn fetch_community_qr(_force: bool) -> Result<CommunityQrInfo, String> {
+  // CLEAN BUILD: no remote community config fetch; local fallback only.
+  return Ok(fallback_community_qr());
+  #[allow(unreachable_code)]
+  let force = _force;
   let cache_lock = COMMUNITY_QR_CACHE
     .get_or_init(|| async { tokio::sync::Mutex::new(None) })
     .await;
@@ -1534,7 +1555,11 @@ fn special_thanks_has_entries(info: &SpecialThanksInfo) -> bool {
     || !info.binance.is_empty()
 }
 
-pub async fn fetch_special_thanks(force: bool) -> Result<SpecialThanksInfo, String> {
+pub async fn fetch_special_thanks(_force: bool) -> Result<SpecialThanksInfo, String> {
+  // CLEAN BUILD: no remote thanks-list fetch; local fallback only.
+  return Ok(fallback_special_thanks());
+  #[allow(unreachable_code)]
+  let force = _force;
   let cache_lock = SPECIAL_THANKS_CACHE
     .get_or_init(|| async { tokio::sync::Mutex::new(None) })
     .await;

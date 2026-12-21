@@ -810,7 +810,7 @@ impl Default for AppSettings {
     Self {
       minimize_to_tray: true,
       prevent_sleep: false,
-      telemetry_enabled: true,
+      telemetry_enabled: false, // CLEAN BUILD
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
@@ -2246,7 +2246,8 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .or_else(|| settings_obj.get("telemetry_enabled"))
       .and_then(|v| v.as_bool())
     {
-      settings.telemetry_enabled = telemetry_enabled;
+      let _ = telemetry_enabled;
+      settings.telemetry_enabled = false; // CLEAN BUILD: never re-enable from stored config
     }
     if let Some(shortcut) = settings_obj
       .get("globalShortcut")
