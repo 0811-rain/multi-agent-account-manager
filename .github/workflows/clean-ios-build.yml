@@ -1,0 +1,121 @@
+name: Clean iOS build
+
+# Clean build of Multi-Agent Account Manager (Diehao) for iPhone:
+# telemetry hard-disabled, no author server baked in, no Pro overlay.
+# See CLEAN_BUILD.md. No secrets are used by this workflow; the IPA is
+# unsigned and must be self-signed before installing (Sideloadly /
+# SideStore / a personal certificate). Manual trigger only: pushing to
+# main must never start an iOS build or publish an iOS release.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ios:
+    name: iOS arm64 unsigned IPA (clean)
+    runs-on: macos-15
+    timeout-minutes: 70
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify no author-server injection points remain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -RInE 'option_env!\("(DIEHAO_SERVER_URL|MAAM_RELAY_URL|DIEHAO_PRO_PUBLIC_KEY_B64)"\)' src-tauri/src src-tauri/build.rs; then
+            echo "Author-server compile-time injection point found; refusing to build." >&2
+            exit 1
+          fi
+          test ! -e src-tauri/src/extensions_local
+          test ! -e .env.local
+          test ! -e .pro-overlay
+          echo "Clean-build checks passed."
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - name: Ensure iOS CLI dependencies
+        run: |
+          for pkg in xcodegen libimobiledevice cocoapods; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+          xcodebuild -version
+          xcodegen --version
+      - run: npm ci
+      - name: Build unsigned iOS IPA (no secrets, no author server)
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset DIEHAO_SERVER_URL
+          unset DIEHAO_PRO_PUBLIC_KEY_B64
+          unset MAAM_RELAY_URL
+          bash scripts/build-ios-ipa.sh
+      - name: Package IPA and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="src-tauri/target/ios/account-manager-ios-unsigned.ipa"
+          test -f "$src"
+          mkdir -p dist-clean
+          # Must keep the -ios-unsigned.ipa suffix: the in-app updater
+          # selects the iOS asset by that suffix.
+          cp "$src" "dist-clean/account-manager-clean-ios-unsigned.ipa"
+          (
+            cd dist-clean
+            shasum -a 256 account-manager-clean-ios-unsigned.ipa > SHA256SUMS
+            cat SHA256SUMS
+          )
+          ls -lh dist-clean/
+      - name: Verify IPA structure and privacy usage descriptions
+        shell: bash
+        run: |
+          set -euo pipefail
+          ipa="dist-clean/account-manager-clean-ios-unsigned.ipa"
+          app_plist="$(unzip -Z1 "$ipa" | grep -E '^Payload/[^/]+\.app/Info\.plist$' | head -n 1)"
+          test -n "$app_plist"
+          unzip -p "$ipa" "$app_plist" > "$RUNNER_TEMP/Info.plist"
+          plutil -p "$RUNNER_TEMP/Info.plist" > "$RUNNER_TEMP/Info.txt"
+          for key in NSCameraUsageDescription NSMicrophoneUsageDescription \
+                     NSPhotoLibraryUsageDescription NSPhotoLibraryAddUsageDescription \
+                     NSLocalNetworkUsageDescription; do
+            if ! grep -q "$key" "$RUNNER_TEMP/Info.txt"; then
+              echo "Info.plist is missing $key; refusing to publish." >&2
+              exit 1
+            fi
+          done
+          grep -E 'CFBundleIdentifier|CFBundleShortVersionString|MinimumOSVersion' "$RUNNER_TEMP/Info.txt" || true
+          echo "IPA structure and usage descriptions verified."
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-arm64-clean-unsigned-ipa
+          path: dist-clean/*
+          if-no-files-found: error
+      - name: Publish clean iOS release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="clean-ios-v0.9.10-r${{ github.run_number }}"
+          gh release create "$tag" \
+            "dist-clean/account-manager-clean-ios-unsigned.ipa" \
+            "dist-clean/SHA256SUMS" \
+            --latest=false \
+            --title "Multi-Agent Account Manager v0.9.10 clean build (iOS unsigned IPA)" \
+            --notes "Self-built clean build from audited open source for iPhone (arm64, iOS 16+). Telemetry hard-disabled, no author server baked in, no Pro overlay. See CLEAN_BUILD.md. This IPA is UNSIGNED: it cannot be installed as-is. Self-sign it first (free Apple ID via Sideloadly/SideStore expires after 7 days and must be re-signed; or use a personal certificate / paid developer account). Published with --latest=false on purpose so the Windows clean build keeps the Latest slot for the desktop updater."
